@@ -1,0 +1,168 @@
+erDiagram
+    %% Operational and offline-training entities live in separate SQLite files.
+    matches ||--o| analyses : has
+    matches ||--o{ feature_snapshots : snapshots
+    matches ||--o{ odds_snapshots : market_quotes
+    matches ||--o{ prediction_runs : predicted_by
+    feature_snapshots ||--o{ prediction_runs : evidence_for
+    prediction_runs ||--o| feedback_logs : settled_by
+    matches ||--o{ issue_top_picks : selected_as
+    prediction_runs ||--o{ issue_top_picks : ranks
+    learning_profiles ||--o{ prediction_runs : may_reference
+
+    training_source_files ||--o{ training_matches : supplies
+    training_matches ||--o{ training_market_quotes : has
+    training_matches ||--o{ training_handicap_examples : yields
+
+    matches {
+        text match_id PK
+        text issue
+        text league
+        text match_time
+        text home_team
+        text away_team
+        text source_match_url
+        text actual_result
+        text actual_score
+    }
+
+    analyses {
+        text match_id PK
+        text collected_at
+        text elo_home
+        text elo_away
+        text market_value_summary
+        text recent_form_home
+        text recent_form_away
+        text head_to_head_summary
+        text injury_or_lineup_notes
+        text european_odds_movement_summary
+        text asian_handicap_summary
+        text betting_ratio_summary
+        text collection_quality_summary
+        text remarks
+    }
+
+    feature_snapshots {
+        int snapshot_id PK
+        text match_id
+        text issue
+        text snapshot_at
+        real home_rating
+        real away_rating
+        real market_home_prob
+        real market_draw_prob
+        real market_away_prob
+        text feature_payload
+    }
+
+    odds_snapshots {
+        int odds_snapshot_id PK
+        text match_id
+        text market_type
+        text bookmaker
+        text captured_at
+        text kickoff_at
+        real handicap_line
+        real handicap_home_odds
+        real handicap_away_odds
+        int is_executable
+    }
+
+    prediction_runs {
+        int run_id PK
+        text match_id
+        text issue
+        int feature_snapshot_id
+        text created_at
+        real final_home_prob
+        real final_draw_prob
+        real final_away_prob
+        text recommendation
+        text recommended_outcome
+        real suggested_stake_pct
+        text handicap_recommendation
+        text handicap_recommended_side
+        text handicap_strategy_version
+        real handicap_line
+        real handicap_home_odds
+        real handicap_away_odds
+        real handicap_expected_value
+        real handicap_confidence
+        real handicap_suggested_stake_pct
+        text predicted_score
+        text final_report
+    }
+
+    feedback_logs {
+        int feedback_id PK
+        int prediction_run_id
+        text match_id
+        text actual_result
+        text actual_score
+        int hit_recommendation
+        real roi_delta
+        text handicap_actual_result
+        int handicap_hit
+    }
+
+    learning_profiles {
+        int learning_profile_id PK
+        text status
+        text calibrator_params
+        text threshold_params
+        text train_metrics
+        text validation_metrics
+    }
+
+    issue_top_picks {
+        int pick_id PK
+        text issue
+        int rank
+        text match_id
+        int run_id
+        real composite_score
+    }
+
+    training_source_files {
+        text division PK
+        text season PK
+        text source_url
+        text sha256
+        int row_count
+        text retrieved_at
+    }
+
+    training_matches {
+        text match_id PK
+        text division
+        text season
+        text match_date
+        text kickoff_at_local
+        text home_team
+        text away_team
+        int home_goals
+        int away_goals
+    }
+
+    training_market_quotes {
+        int quote_id PK
+        text match_id
+        text market_type
+        text phase
+        text bookmaker
+        real line
+        real home_odds
+        real away_odds
+    }
+
+    training_handicap_examples {
+        text match_id PK
+        text phase PK
+        real handicap_line
+        real handicap_home_odds
+        real handicap_away_odds
+        int goal_difference
+        text home_settlement_state
+        int home_label
+    }

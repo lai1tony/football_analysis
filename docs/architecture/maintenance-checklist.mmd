@@ -1,0 +1,46 @@
+flowchart TD
+    A[Change Type] --> B{Collection logic?}
+    A --> C{Prediction logic?}
+    A --> D{Strategy logic?}
+    A --> E{Web action logic?}
+    A --> F{Application code?}
+    A --> H{Offline training store?}
+    A --> I{Strict historical research?}
+
+    B -- Yes --> B1[Probe 500 pages<br/>list_current_matches.py / collect_current_first_match.py]
+    B1 --> B2[Check collection quality and fallback noise]
+    B2 --> B3[Run collection quality tests]
+
+    C -- Yes --> C1[Preserve model isolation]
+    C1 --> C2[Run test_prediction_model_isolation]
+    C2 --> C3[Verify post-kickoff runs do not replace<br/>the pre-match canonical run]
+    C3 --> C4[Run test_feedback_backtest<br/>and relevant summary/backtest]
+
+    D -- Yes --> D1[Verify no current-issue leakage]
+    D1 --> D2[Run transparent market strategy tests]
+    D2 --> D3[Check 6-book gate, Liv quote,<br/>60% agreement, and missing-data watch]
+
+    E -- Yes --> E1[Verify selected_match_ids scope]
+    E1 --> E2[Ensure unselected latest runs are not rewritten]
+    E2 --> E3[Run test_app_match_selection]
+
+    F -- Yes --> F1[Bump APP_VERSION in data/app.py]
+    F1 --> F2[Keep start_app.bat version in sync]
+
+    H -- Yes --> H1[Install requirements-training.txt]
+    H1 --> H2[Verify source manifest and SHA-256]
+    H2 --> H3[Confirm no writes to football_data.db]
+    H3 --> H4[Run test_football_data_training_store]
+
+    I -- Yes --> I1[Keep the complete universe<br/>and remove settlement fields]
+    I1 --> I2[Checkpoint every issue<br/>before reading its settlement]
+    I2 --> I3[Reject warmup, freeze, issue quota,<br/>Exact Block Walk, and current labels]
+    I3 --> I4[Verify artifact SHA-256<br/>and relevant strict tests]
+
+    B3 --> G[Document behavior if boundary changed]
+    C4 --> G
+    D3 --> G
+    E3 --> G
+    F2 --> G
+    H4 --> G
+    I4 --> G

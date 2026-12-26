@@ -1,0 +1,75 @@
+sequenceDiagram
+    participant U as User
+    participant UI as Flask app.py
+    participant CS as collection_service
+    participant S500 as source_500_client
+    participant STR as collection_strategy
+    participant FE as feature_engine
+    participant PE as prediction_engine
+    participant DB as SQLite
+    participant LLM as OpenAI-compatible API
+    participant RCLI as Offline training CLI
+    participant FD as Football-Data CSV
+    participant TDB as Isolated training store
+    participant SCLI as Strict handicap research CLI
+    participant TM as Transfermarkt/Elo histories
+    participant J as Label-free JSON artifacts
+
+    U->>UI: Sync matches
+    UI->>CS: sync_matches()
+    CS->>S500: fetch_current_matches()
+    S500-->>CS: Match list
+    CS->>DB: upsert_matches()
+
+    U->>UI: Collect match data
+    UI->>CS: collect_match(match_id)
+    CS->>DB: get_match()
+    CS->>S500: fetch_html_batch(shuju/ouzhi/touzhu/yazhi)
+    S500-->>CS: Core 500 pages
+    CS->>CS: Parse strength, form, H2H, odds, betting ratio, handicap
+    CS->>STR: apply_unified_collection_strategy()
+    STR-->>CS: Filled fields and quality summary
+    CS->>FE: build_feature_snapshot()
+    FE-->>CS: Feature snapshot
+    CS->>DB: save_analysis() + save_feature_snapshot() + save_odds_snapshots()
+
+    U->>UI: Predict match or issue
+    UI->>PE: predict_match(match_id) / predict_issue(issue)
+    PE->>DB: get_match_analysis()
+    PE->>FE: build_match_features()
+    PE->>PE: run_data_quality()
+    PE->>PE: predict_outcome_model()
+    PE->>PE: predict_handicap_model()
+    PE->>PE: predict_score_model()
+    PE->>LLM: Optional review, arbitration, score, summary
+    LLM-->>PE: Review and report payloads
+    PE->>DB: append save_prediction_run()<br/>preserve prior pre-match runs
+    PE->>PE: apply_target_batch_strategy_to_issue()
+    PE->>DB: get_latest_executable_handicap_market_quotes()
+    DB-->>PE: Latest pre-match quote batch
+    PE->>PE: apply_handicap_transparent_market_rule_to_issue()
+    PE->>DB: update_prediction_run_fields()
+
+    U->>UI: Settle results
+    UI->>PE: settle_issue_results() / settle_match_result()
+    PE->>DB: resolve latest pre-kickoff run when present
+    DB-->>PE: canonical run; legacy latest-run fallback if none survived
+    PE->>S500: fetch_issue_results() / fetch_result_from_match_url()
+    S500-->>PE: Final result and score
+    PE->>DB: upsert_match_results() + save_feedback_log()
+
+    Note over RCLI,TDB: Offline research path; no writes to operational football_data.db
+    U->>RCLI: download / build / all
+    RCLI->>FD: Fetch selected league-season CSV files
+    FD-->>RCLI: Raw CSV bytes
+    RCLI->>RCLI: Validate columns, rows, URL, SHA-256, manifest
+    RCLI->>TDB: Build normalized matches, quotes, five-state examples
+    RCLI->>TDB: Export rebuildable Parquet and reports
+
+    Note over SCLI,J: Strict independent research; no production writes
+    U->>SCLI: Rebuild value, form, and Elo artifacts
+    SCLI->>TM: Read only data available before each issue cutoff
+    TM-->>SCLI: Known-at team features
+    SCLI->>J: Write full-universe label-free decisions for an issue
+    SCLI->>DB: Read that issue's settlement only after checkpoint
+    SCLI->>J: Write isolated metrics and SHA-256 audit

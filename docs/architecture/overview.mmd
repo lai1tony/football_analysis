@@ -1,0 +1,52 @@
+flowchart TD
+    User[User / Browser / CLI] --> UI[Flask Web UI<br/>data/app.py]
+    User --> CLI[CLI Scripts<br/>run_full_pipeline.py / run_prediction.py]
+    User --> ResearchCLI[Offline Research CLI<br/>football_data_training_store.py]
+    User --> StrictResearchCLI[Strict Independent Handicap Research<br/>Transfermarkt / Elo scripts]
+
+    UI --> Facade[collector_store.py<br/>Compatibility facade]
+    UI --> Prediction
+    UI --> Repo
+    CLI --> Facade
+    CLI --> Collection
+    CLI --> Prediction
+    CLI --> Repo
+
+    Facade --> Collection[Collection Orchestration<br/>collection_service.py]
+    Facade --> Prediction[Prediction Engine<br/>prediction_engine.py]
+    Facade --> Repo[SQLite Repository<br/>collection_repository.py]
+
+    Collection --> Source500[500.com / odds.500.com<br/>source_500_client.py]
+    Collection --> Strategy[Unified Collection Strategy<br/>collection_strategy.py]
+    Collection --> Lineup[Injury and Lineup Supplements<br/>source_lineup_client.py]
+    Collection --> Supplement[Public Source Supplements<br/>source_supplement_client.py]
+    Collection --> Understat[Understat / xG<br/>source_understat_client.py]
+    Collection --> MarketValue[Squad Market Value<br/>source_market_value_client.py]
+    Collection --> Feature[Feature Snapshots<br/>feature_engine.py]
+    Collection --> Odds[Executable Market Snapshots<br/>odds_snapshots]
+
+    Prediction --> Feature
+    Prediction --> Outcome[Outcome Model<br/>predict_outcome_model]
+    Prediction --> Handicap[Handicap Model<br/>predict_handicap_model]
+    Prediction --> Score[Score Model<br/>predict_score_model]
+    Prediction --> LLM[LLM Review / Arbitration / Summary<br/>config_service.py]
+    Prediction --> Learning[Learning Profiles<br/>learning_engine.py]
+    Prediction --> Policy[Action and Outcome Policies<br/>action_policy.py / outcome_policy.py]
+    Prediction --> HandicapStrategy[Transparent Market Rule<br/>handicap_transparent_market_strategy.py]
+
+    Repo --> DB[(data/football_data.db)]
+    Collection --> Repo
+    Odds --> Repo
+    Prediction --> Repo
+    Learning --> Repo
+
+    ResearchCLI --> FootballData[Football-Data historical CSV]
+    ResearchCLI --> TrainingStore[(Isolated historical_odds_training.db)]
+    TrainingStore --> TrainingParquet[Rebuildable Parquet / reports / models]
+    TrainingStore --> Isolation[No writes to football_data.db]
+
+    StrictResearchCLI --> Transfermarkt[CC0 Transfermarkt histories]
+    StrictResearchCLI --> Elo[ClubElo / national Elo histories]
+    Transfermarkt --> StrictArtifacts[Label-free JSON features / decisions / reports]
+    Elo --> StrictArtifacts
+    StrictArtifacts --> Isolation

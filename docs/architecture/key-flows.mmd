@@ -1,0 +1,57 @@
+flowchart TB
+    subgraph CollectionFlow[Collection Flow]
+        C1[collect_match] --> C2[get_match]
+        C2 --> C3[fetch_html_batch<br/>shuju / ouzhi / touzhu / yazhi]
+        C3 --> C4[Parse core dimensions]
+        C4 --> C5[Supplement injury / lineup when not fast_mode]
+        C5 --> C6[apply_unified_collection_strategy]
+        C6 --> C7{Missing required dimensions?}
+        C7 -- No --> C8[save analysis, feature,<br/>and odds snapshots]
+        C7 -- Yes --> C9[Public source supplement or failure remark]
+        C9 --> C8
+    end
+
+    subgraph PredictionFlow[Prediction Flow]
+        P1[predict_match / predict_issue] --> P2[get_match_analysis]
+        P2 --> P3[build_prediction_context]
+        P3 --> P4[predict_outcome_model]
+        P3 --> P5[predict_handicap_model]
+        P3 --> P6[predict_score_model]
+        P4 --> P7[build_prediction_run_payload]
+        P5 --> P7
+        P6 --> P7
+        P7 --> P8[append save_prediction_run<br/>retain pre-kickoff canonical evidence]
+        P8 --> P9[apply WDL production strategy]
+        P8 --> P10[read latest executable<br/>handicap odds snapshots]
+        P10 --> P11{6+ books, Liv present,<br/>agreement >= 60%?}
+        P11 -- Yes --> P12[select Liv lower-water side<br/>persist line, both odds, and agreement]
+        P11 -- No --> P13[watch]
+    end
+
+    subgraph SettlementLearningFlow[Settlement and Learning Flow]
+        S1[settle_issue_results / settle_match_result] --> S1A[resolve latest pre-kickoff run<br/>legacy fallback if none survived]
+        S1A --> S2[fetch 500 result]
+        S2 --> S3[upsert_match_results]
+        S3 --> S4[save_feedback_log]
+        S4 --> S5[summarize_backtest]
+        S4 --> S6[train_learning_profile]
+        S6 --> S7[learning_profiles]
+        S7 --> P3
+    end
+
+    subgraph OfflineResearchFlow[Isolated Football-Data Research Flow]
+        R1[download selected CSV files] --> R2[validate rows and write SHA-256 manifest]
+        R2 --> R3[build isolated historical_odds_training.db]
+        R3 --> R4[export Parquet and reports]
+        R4 --> R5[research only<br/>no production caller]
+    end
+
+    subgraph StrictIndependentResearchFlow[Strict Independent Handicap Research]
+        I1[build Transfermarkt / Elo<br/>known-at feature artifacts] --> I2[write full-issue<br/>label-free decision checkpoint]
+        I2 --> I3[read that issue settlement]
+        I3 --> I4[write isolated metrics<br/>and SHA-256 audit]
+        I4 --> I5[research only<br/>no production caller]
+    end
+
+    C8 --> P1
+    P8 --> S1

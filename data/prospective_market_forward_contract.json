@@ -1,0 +1,33 @@
+{
+  "classification": "prospective_market_forward_holdout_contract",
+  "contract_version": "opening_t15_independent_v1",
+  "created_at": "2026-07-29T08:00:13+08:00",
+  "block_id": "sfc_26098_plus_500",
+  "start_issue": "26098",
+  "interim_blind_block_matches": 500,
+  "minimum_settled_rows_per_phase": 3000,
+  "stages": [
+    "opening",
+    "t15"
+  ],
+  "stage_windows": {
+    "opening": {
+      "minimum_seconds_before_kickoff": 86400,
+      "maximum_seconds_before_kickoff": 1209600
+    },
+    "t15": {
+      "minimum_seconds_before_kickoff": 600,
+      "maximum_seconds_before_kickoff": 1200
+    }
+  },
+  "fixed_baseline_strategy": "transparent_market_v1|bid2_lower_water|agreement0.60|quotes6",
+  "denominator_policy": "all matches in each issue manifest frozen before the issue's first kickoff",
+  "decision_policy": "one match, one stage, one fixed strategy; no cross-match ranking or quota",
+  "settlement_visibility": "do not read or report outcomes before the 500-match interim block is frozen",
+  "training_policy": "opening and t15 remain separate; 3000 complete settled rows per phase are required before model training",
+  "strict_hit_states": [
+    "full_win",
+    "half_win"
+  ],
+  "push_is_hit": false
+}
