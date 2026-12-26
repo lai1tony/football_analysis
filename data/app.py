@@ -60,7 +60,7 @@ from handicap_transparent_market_strategy import STRATEGY_KEY as HANDICAP_TRANSP
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261226-01"
+APP_VERSION = "Ver20261226-03"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 

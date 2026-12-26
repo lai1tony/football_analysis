@@ -137,6 +137,69 @@ class ReviewModelSettlementTests(unittest.TestCase):
         self.assertAlmostEqual(summary["review_model_handicap_hit_rate"], 0.5)
         self.assertEqual(summary["review_model_handicap_pushes"], 1)
 
+    def test_review_model_summary_counts_only_valid_settled_over_under_predictions(self) -> None:
+        scenarios = (
+            ("over-full-win", "over", 2.5, "2-1", "completed"),
+            ("over-half-win", "over", 2.75, "2-1", "completed"),
+            ("over-half-loss", "over", 3.25, "2-1", "completed"),
+            ("over-full-loss", "over", 3.5, "2-1", "completed"),
+            ("over-push", "over", 3.0, "2-1", "completed"),
+            ("under-full-win", "under", 3.5, "2-1", "completed"),
+            ("under-half-win", "under", 3.25, "2-1", "completed"),
+            ("under-half-loss", "under", 2.75, "2-1", "completed"),
+            ("under-full-loss", "under", 2.5, "2-1", "completed"),
+            ("under-push", "under", 3.0, "2-1", "completed"),
+            ("zero-line", "over", 0.0, "1-0", "completed"),
+            ("failed", "over", 2.5, "2-1", "failed"),
+            ("skipped", "over", 2.5, "2-1", "skipped"),
+            ("invalid-side", "home", 2.5, "2-1", "completed"),
+            ("missing-line", "over", None, "2-1", "completed"),
+            ("invalid-line", "over", "invalid", "2-1", "completed"),
+            ("non-quarter-line", "over", 2.6, "2-1", "completed"),
+            ("non-finite-line", "over", float("inf"), "2-1", "completed"),
+            ("negative-line", "over", -0.5, "2-1", "completed"),
+            ("missing-score", "over", 2.5, "", "completed"),
+            ("bad-score", "over", 2.5, "2-1-0", "completed"),
+            ("negative-score", "over", 2.5, "-1-2", "completed"),
+            ("no-feedback", "over", 2.5, "2-1", "completed"),
+            ("legacy", "over", 2.5, "2-1", "completed"),
+            ("other-issue", "under", 4.5, "2-1", "completed"),
+        )
+        for match_id, side, line, score, status in scenarios:
+            run_id = self.insert_run(
+                match_id, recommended_outcome="home", handicap_side="home",
+                handicap_line=0.0, review_model=match_id != "legacy",
+            )
+            with closing(collection_repository.get_connection()) as conn:
+                conn.execute(
+                    """UPDATE prediction_runs SET over_under_prediction = ?,
+                       over_under_line = ?, over_under_prediction_status = ?, issue = ?
+                       WHERE run_id = ?""",
+                    (side, line, status, "20261219" if match_id == "other-issue" else "20261220", run_id),
+                )
+                conn.commit()
+            if match_id != "no-feedback":
+                prediction_engine.record_feedback(
+                    run_id, match_id, "home", actual_score=score, result_status="settled",
+                )
+
+        for kwargs, samples, hits, pushes in (
+            ({"issue": "20261220"}, 9, 5, 2),
+            ({"issues": ["20261220"]}, 9, 5, 2),
+            ({}, 10, 6, 2),
+            ({"issue": "20261219"}, 1, 1, 0),
+            ({"issue": "missing"}, 0, 0, 0),
+            ({"issues": []}, 0, 0, 0),
+        ):
+            with self.subTest(scope=kwargs):
+                summary = collection_repository.get_feedback_summary(**kwargs)
+                self.assertEqual(summary["review_model_over_under_samples"], samples)
+                self.assertEqual(summary["review_model_over_under_hits"], hits)
+                self.assertEqual(summary["review_model_over_under_pushes"], pushes)
+                self.assertAlmostEqual(
+                    summary["review_model_over_under_hit_rate"], hits / samples if samples else 0.0,
+                )
+
     def test_review_model_feedback_is_prediction_only_and_excluded_from_backtest(self) -> None:
         match_id = "review-only"
         run_id = self.insert_run(

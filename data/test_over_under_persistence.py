@@ -137,7 +137,12 @@ class OverUnderDisplayTests(unittest.TestCase):
                     "get_match_analysis": analysis, "list_prediction_runs": [{**run, **fields}],
                     "get_canonical_prediction_run": run, "get_feedback_log": None,
                     "list_pending_manual_review_runs": [], "get_collection_stats": {},
-                    "get_feedback_summary": {}, "build_sections": [],
+                    "get_feedback_summary": {
+                        "review_model_over_under_samples": 8,
+                        "review_model_over_under_hits": 5,
+                        "review_model_over_under_pushes": 2,
+                        "review_model_over_under_hit_rate": 0.625,
+                    }, "build_sections": [],
                     "list_odds_snapshots_for_match": [],
                     "build_asian_handicap_summary_from_snapshots": "",
                 }
@@ -146,6 +151,13 @@ class OverUnderDisplayTests(unittest.TestCase):
                 response = web_app_module.app.test_client().get("/?match_id=OU1&issue=20261226")
                 body = response.get_data(as_text=True)
                 self.assertEqual(response.status_code, 200)
+                stats_panel = body.partition('class="prediction-result-topbar"')[2].partition("</section>")[0]
+                self.assertIn("复核模型命中统计", stats_panel)
+                for label, value in (
+                    ("大小球命中率", "62.5%"), ("大小球预测样本", "8"),
+                    ("大小球命中", "5"), ("大小球走盘", "2"),
+                ):
+                    self.assertRegex(stats_panel, f"{label}</span>\\s*<strong>{value}</strong>")
                 self.assertTrue("大小球预测" in body, "页面缺少大小球预测")
                 for text in expected:
                     self.assertTrue(text in body, f"页面缺少 {text}")

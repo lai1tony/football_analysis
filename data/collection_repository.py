@@ -2735,6 +2735,8 @@ def get_feedback_summary(
     issues: list[str] | None = None,
     current_strategy_only: bool = False,
 ) -> dict:
+    from asian_handicap_math import settlement_state
+
     def _operation(conn: sqlite3.Connection) -> dict:
         issue_text = str(issue or "").strip()
         issue_values = [str(item or "").strip() for item in (issues or []) if str(item or "").strip()]
@@ -2831,6 +2833,39 @@ def get_feedback_summary(
             + "\n              AND ".join(review_filters),
             tuple(params),
         ).fetchone()
+        over_under_rows = conn.execute(
+            """
+            SELECT p.over_under_line, p.over_under_prediction, f.actual_score
+            FROM feedback_logs f
+            JOIN prediction_runs p ON p.run_id = f.prediction_run_id
+            WHERE """
+            + "\n              AND ".join([
+                *review_filters,
+                "p.over_under_prediction_status = 'completed'",
+                "p.over_under_prediction IN ('over', 'under')",
+            ]),
+            tuple(params),
+        ).fetchall()
+        review_model_over_under_samples = 0
+        review_model_over_under_hits = 0
+        review_model_over_under_pushes = 0
+        for over_under_row in over_under_rows:
+            try:
+                line = float(over_under_row["over_under_line"])
+            except (TypeError, ValueError):
+                continue
+            score = re.fullmatch(r"\s*(\d+)\s*[-:：]\s*(\d+)\s*", str(over_under_row["actual_score"] or ""))
+            if not score or line < 0 or not (line * 4).is_integer():
+                continue
+            state = settlement_state(
+                int(score[1]) + int(score[2]), 0, -line,
+                "home" if over_under_row["over_under_prediction"] == "over" else "away",
+            )
+            if state == "push":
+                review_model_over_under_pushes += 1
+            else:
+                review_model_over_under_samples += 1
+                review_model_over_under_hits += state in {"full_win", "half_win"}
         total = int(row["total"] or 0)
         hits = int(row["hits"] or 0)
         total_roi = float(row["total_roi"] or 0.0)
@@ -2880,6 +2915,14 @@ def get_feedback_summary(
                 else 0.0
             ),
             "review_model_handicap_pushes": review_model_handicap_pushes,
+            "review_model_over_under_samples": review_model_over_under_samples,
+            "review_model_over_under_hits": review_model_over_under_hits,
+            "review_model_over_under_hit_rate": (
+                review_model_over_under_hits / review_model_over_under_samples
+                if review_model_over_under_samples
+                else 0.0
+            ),
+            "review_model_over_under_pushes": review_model_over_under_pushes,
         }
 
     return _run_read(_operation)

@@ -186,6 +186,18 @@
             <span>让球走盘</span>
             <strong>{{ review_model_feedback_summary.get('review_model_handicap_pushes', 0) }}</strong>
           </div>
+          <div class="insight-item">
+            <span>大小球预测样本</span>
+            <strong>{{ review_model_feedback_summary.get('review_model_over_under_samples', 0) }}</strong>
+          </div>
+          <div class="insight-item">
+            <span>大小球命中率</span>
+            <strong>{{ '%.1f'|format(review_model_feedback_summary.get('review_model_over_under_hit_rate', 0) * 100) }}%</strong>
+          </div>
+          <div class="insight-item">
+            <span>大小球走盘</span>
+            <strong>{{ review_model_feedback_summary.get('review_model_over_under_pushes', 0) }}</strong>
+          </div>
         </div>
         <div class="feedback-action-grid">
           <form method="post" action="{{ url_for('history_settle') }}" data-busy-form data-progress-form="settle">
@@ -402,6 +414,10 @@
               <span>让球盘命中率</span>
               <strong>{{ '%.1f'|format(prediction_result_summary.get('review_model_handicap_hit_rate', 0) * 100) }}%</strong>
             </div>
+            <div class="prediction-result-rate">
+              <span>大小球命中率</span>
+              <strong>{{ '%.1f'|format(prediction_result_summary.get('review_model_over_under_hit_rate', 0) * 100) }}%</strong>
+            </div>
           </div>
         </div>
         <div class="prediction-result-grid">
@@ -424,6 +440,18 @@
           <div class="prediction-result-stat">
             <span>让球走盘</span>
             <strong>{{ prediction_result_summary.get('review_model_handicap_pushes', 0) }}</strong>
+          </div>
+          <div class="prediction-result-stat">
+            <span>大小球预测样本</span>
+            <strong>{{ prediction_result_summary.get('review_model_over_under_samples', 0) }}</strong>
+          </div>
+          <div class="prediction-result-stat prediction-result-stat-hit">
+            <span>大小球命中</span>
+            <strong>{{ prediction_result_summary.get('review_model_over_under_hits', 0) }}</strong>
+          </div>
+          <div class="prediction-result-stat">
+            <span>大小球走盘</span>
+            <strong>{{ prediction_result_summary.get('review_model_over_under_pushes', 0) }}</strong>
           </div>
         </div>
       </section>
