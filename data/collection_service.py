@@ -27,6 +27,7 @@ from collection_repository import (
     save_feature_snapshot,
     save_failed_analysis,
     save_odds_snapshots,
+    serialized_match_operation,
     serialize_match,
     update_match_kickoff_at,
     upsert_matches,
@@ -2317,7 +2318,7 @@ def extract_company_handicap_quotes(html: str) -> list[dict[str, Any]]:
     return quotes
 
 
-def parse_over_under_summary(summary: str) -> dict[str, Any]:
+def parse_over_under_summary(summary: str, *, allow_historical: bool = False) -> dict[str, Any]:
     """Read a real, complete pre-match 500 single-bookmaker total quote."""
     try:
         quote = json.loads(summary)
@@ -2335,7 +2336,10 @@ def parse_over_under_summary(summary: str) -> dict[str, Any]:
             return {}
         captured_at = str(quote.get("captured_at", ""))
         kickoff_at = str(quote.get("kickoff_at", ""))
-        if not _is_pre_match_capture(captured_at, kickoff_at):
+        if allow_historical:
+            datetime.fromisoformat(captured_at)
+            datetime.fromisoformat(kickoff_at)
+        elif not _is_pre_match_capture(captured_at, kickoff_at):
             return {}
         parsed = {}
         for prefix in ("initial", "current"):
@@ -2405,6 +2409,7 @@ def extract_company_over_under_quotes(html: str) -> list[dict[str, Any]]:
 
 def build_over_under_summary(
     html: str, *, captured_at: str, kickoff_at: str, source_url: str,
+    allow_historical: bool = False,
 ) -> str:
     quotes = extract_company_over_under_quotes(html)
     quotes.sort(key=lambda quote: (quote["bookmaker"] != "立博", EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"])))
@@ -2413,7 +2418,7 @@ def build_over_under_summary(
             **quote, "source": "500", "source_url": source_url,
             "captured_at": captured_at, "kickoff_at": kickoff_at,
         }, ensure_ascii=False)
-        if parse_over_under_summary(summary):
+        if parse_over_under_summary(summary, allow_historical=allow_historical):
             return summary
     return ""
 
@@ -2861,11 +2866,17 @@ def _repair_prematch_500_dimension_fields(
     return bool(repaired)
 
 
+@serialized_match_operation
 def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = False) -> dict:
     match = get_match(match_id)
     if match is None:
         raise RuntimeError(f"未找到 match_id={match_id} 的对赛。")
 
+    save_failed_analysis(
+        match_id,
+        f"{COLLECTION_FAILURE_PREFIX}本次采集尚未完成",
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
     match_label = f"{match['home_team']} vs {match['away_team']}"
     _emit_progress(
         progress_callback,
@@ -2881,14 +2892,21 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     )
     ouzhi_url = match["ouzhi_url"] if "ouzhi_url" in match.keys() and match["ouzhi_url"] else _default_ouzhi_url(match_id)
     yazhi_url = match["yazhi_url"] if "yazhi_url" in match.keys() and match["yazhi_url"] else f"https://odds.500.com/fenxi/yazhi-{match_id}.shtml"
-    base_pages = fetch_html_batch(
-        {
-            "shuju": match["shuju_url"],
-            "ouzhi": ouzhi_url,
-            "touzhu": match["touzhu_url"],
-            "yazhi": yazhi_url,
-        }
-    )
+    try:
+        base_pages = fetch_html_batch(
+            {
+                "shuju": match["shuju_url"],
+                "ouzhi": ouzhi_url,
+                "touzhu": match["touzhu_url"],
+                "yazhi": yazhi_url,
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        save_failed_analysis(
+            match_id, f"{COLLECTION_FAILURE_PREFIX}{exc}",
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        raise
     shuju_html = base_pages["shuju"]
     ouzhi_html = base_pages["ouzhi"]
     touzhu_html = base_pages["touzhu"]
@@ -3020,6 +3038,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     over_under_summary = build_over_under_summary(
         over_under_html, captured_at=over_under_captured_at,
         kickoff_at=kickoff_at, source_url=over_under_url,
+        allow_historical=_is_pre_match_capture(kickoff_at, over_under_captured_at),
     )
     if not over_under_summary and existing_analysis is not None:
         previous_summary = str(_field_value(existing_analysis, "over_under_summary", "") or "")
@@ -3347,7 +3366,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
         else:
             status_message = f"采集完成，但摘要模型未复核：{match_label}；{'; '.join(failure_details)}"
     analysis["betting_heat_summary"] = analysis.get("betting_ratio_summary", "") or ""
-    over_under_quote = parse_over_under_summary(over_under_summary)
+    over_under_quote = parse_over_under_summary(over_under_summary, allow_historical=True)
     over_under_quality = (
         "dim3_market.over_under_summary: "
         f"status={'success' if over_under_quote else 'missing'}; stage=primary; source=500.com/daxiao; "
@@ -3396,6 +3415,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     return result
 
 
+@serialized_match_operation
 def collect_match_with_auto_retry(
     match_id: str,
     *,
@@ -3474,6 +3494,7 @@ def collect_match_with_auto_retry(
     return final_result
 
 
+@serialized_match_operation
 def _collect_match_fast_then_retry_if_incomplete(
     match_id: str,
     progress_callback=None,

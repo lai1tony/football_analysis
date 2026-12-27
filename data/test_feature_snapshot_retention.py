@@ -113,16 +113,24 @@ class FeatureSnapshotRetentionTests(unittest.TestCase):
             )
 
         repository._run_write(insert_prediction)
+        run_id = repository.list_prediction_runs("M1", limit=1)[0]["run_id"]
+        repository.save_feedback_log({
+            "prediction_run_id": run_id, "match_id": "M1", "actual_result": "home",
+            "actual_score": "2-1", "settled_at": "2026-07-27 03:00:00",
+            "hit_recommendation": 1, "roi_delta": 0.15, "roi_source": "auto", "notes": "",
+        })
         second_id = repository.save_feature_snapshot(snapshot("M1", "2026-07-27 02:00:00"))
         self.assertEqual(
             {row["snapshot_id"] for row in repository.list_feature_snapshots("M1", limit=10)},
-            {first_id, second_id},
+            {second_id},
         )
+        self.assertIsNone(repository.get_prediction_run(run_id))
+        self.assertIsNone(repository.get_feedback_log(run_id))
 
         repository.init_db()
         self.assertEqual(
             {row["snapshot_id"] for row in repository.list_feature_snapshots("M1", limit=10)},
-            {first_id, second_id},
+            {second_id},
         )
 
 

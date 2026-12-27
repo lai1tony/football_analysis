@@ -870,6 +870,9 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
         )
         collection_repository.compute_issue_top_picks(issue)
         self.assertTrue(collection_repository.get_issue_top_picks(issue))
+        prediction_engine.record_feedback(
+            first_run_id, "M1", "home", actual_score="2-1", result_status="settled",
+        )
 
         second_run_id = collection_repository.save_prediction_run(
             self.prediction_payload(
@@ -885,12 +888,14 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
 
         self.assertEqual(
             [int(run["run_id"]) for run in runs],
-            [second_run_id, first_run_id],
+            [second_run_id],
         )
-        self.assertIsNotNone(collection_repository.get_prediction_run(first_run_id))
+        self.assertIsNone(collection_repository.get_prediction_run(first_run_id))
+        self.assertIsNone(collection_repository.get_feedback_log(first_run_id))
         self.assertIsNotNone(canonical)
         self.assertEqual(int(canonical["run_id"]), second_run_id)
         self.assertEqual(collection_repository.get_issue_top_picks(issue), [])
+        self.assertEqual(collection_repository.get_match("M1")["actual_score"], "2-1")
 
     def test_post_kickoff_prediction_preserves_settled_pre_match_baseline(self) -> None:
         issue = "26088"
@@ -928,14 +933,16 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
 
         self.assertEqual(
             [int(run["run_id"]) for run in runs],
-            [post_match_run_id, pre_match_run_id],
+            [post_match_run_id],
         )
-        self.assertIsNotNone(collection_repository.get_prediction_run(pre_match_run_id))
-        self.assertIsNotNone(collection_repository.get_feedback_log(pre_match_run_id))
+        self.assertIsNone(collection_repository.get_prediction_run(pre_match_run_id))
+        self.assertIsNone(collection_repository.get_feedback_log(pre_match_run_id))
         self.assertIsNone(collection_repository.get_feedback_log(post_match_run_id))
         self.assertIsNotNone(canonical)
-        self.assertEqual(int(canonical["run_id"]), pre_match_run_id)
-        self.assertEqual(collection_repository.get_feedback_summary(issue)["hit_predictions"], 1)
+        self.assertEqual(int(canonical["run_id"]), post_match_run_id)
+        self.assertEqual(collection_repository.get_feedback_summary(issue)["hit_predictions"], 0)
+        self.assertEqual(collection_repository.get_match("M1")["actual_result"], "home")
+        self.assertEqual(collection_repository.get_match("M1")["actual_score"], "2-1")
 
     def test_post_kickoff_prediction_cannot_be_settled_over_pre_match_baseline(self) -> None:
         issue = "26088"
@@ -959,37 +966,52 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
             )
         )
 
-        with self.assertRaisesRegex(RuntimeError, f"run_id={pre_match_run_id}"):
+        with self.assertRaises(RuntimeError):
             prediction_engine.record_feedback(
-                post_match_run_id,
+                pre_match_run_id,
                 "M2",
-                "away",
+                "home",
                 result_status="settled",
             )
         result = prediction_engine.record_feedback(
-            pre_match_run_id,
+            post_match_run_id,
             "M2",
-            "home",
+            "away",
+            actual_score="0-1",
             result_status="settled",
         )
 
-        self.assertIsNotNone(collection_repository.get_prediction_run(pre_match_run_id))
+        self.assertIsNone(collection_repository.get_prediction_run(pre_match_run_id))
         self.assertIsNotNone(collection_repository.get_prediction_run(post_match_run_id))
-        self.assertEqual(result["prediction_run_id"], pre_match_run_id)
+        self.assertEqual(result["prediction_run_id"], post_match_run_id)
         self.assertEqual(collection_repository.get_feedback_summary(issue)["hit_predictions"], 1)
 
     def test_init_db_preserves_latest_pre_match_and_post_match_runs(self) -> None:
         issue = "26088"
         self.insert_match("M3", issue=issue, match_time="2026-04-01 20:00:00")
-        first_run_id = collection_repository.save_prediction_run(
-            self.prediction_payload("M3", issue=issue, created_at="2026-04-01 18:00:00")
+        with closing(collection_repository.get_connection()) as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_prediction_runs_match_id_unique")
+            conn.commit()
+        first_run_id = self.insert_run(
+            "M3", issue=issue, created_at="2026-04-01 18:00:00",
         )
-        canonical_run_id = collection_repository.save_prediction_run(
-            self.prediction_payload("M3", issue=issue, created_at="2026-04-01 19:00:00")
+        canonical_run_id = self.insert_run(
+            "M3", issue=issue, created_at="2026-04-01 19:00:00",
         )
-        post_match_run_id = collection_repository.save_prediction_run(
-            self.prediction_payload("M3", issue=issue, created_at="2026-04-01 23:05:00")
+        post_match_run_id = self.insert_run(
+            "M3", issue=issue, created_at="2026-04-01 23:05:00",
         )
+        collection_repository.save_feedback_log({
+            "prediction_run_id": first_run_id, "match_id": "M3", "actual_result": "home",
+            "actual_score": "2-1", "settled_at": "2026-04-01 22:00:00",
+            "hit_recommendation": 1, "roi_delta": 0.15, "roi_source": "auto", "notes": "",
+        })
+        with closing(collection_repository.get_connection()) as conn:
+            conn.execute(
+                "INSERT INTO issue_top_picks (issue, rank, match_id, run_id) VALUES (?, 1, ?, ?)",
+                (issue, "M3", first_run_id),
+            )
+            conn.commit()
 
         collection_repository.init_db()
         runs = collection_repository.list_prediction_runs("M3", limit=None)
@@ -997,10 +1019,74 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
 
         self.assertEqual(
             [int(run["run_id"]) for run in runs],
-            [post_match_run_id, canonical_run_id, first_run_id],
+            [post_match_run_id],
         )
+        self.assertIsNone(collection_repository.get_prediction_run(first_run_id))
+        self.assertIsNone(collection_repository.get_prediction_run(canonical_run_id))
+        self.assertIsNone(collection_repository.get_feedback_log(first_run_id))
+        self.assertEqual(collection_repository.get_issue_top_picks(issue), [])
         self.assertIsNotNone(canonical)
-        self.assertEqual(int(canonical["run_id"]), canonical_run_id)
+        self.assertEqual(int(canonical["run_id"]), post_match_run_id)
+
+    def test_failed_latest_prediction_clears_previous_results(self) -> None:
+        issue = "20261220"
+        self.insert_match("M1", issue=issue, match_time="2026-12-20 20:00:00")
+        self.insert_match("KEEP", issue=issue, match_time="2026-12-20 20:00:00")
+        old_run = self.insert_run("M1", issue=issue, created_at="2026-12-20 18:00:00")
+        keep_run = self.insert_run("KEEP", issue=issue, created_at="2026-12-20 18:00:00")
+        prediction_engine.record_feedback(
+            old_run, "M1", "home", actual_score="2-1", result_status="settled",
+        )
+        row = dict(collection_repository.get_match("M1"))
+        row["collected_at"] = "2026-12-20 17:00:00"
+        with (
+            patch.object(prediction_engine, "get_match_analysis", return_value=row),
+            patch.object(prediction_engine, "get_collection_failure_reason", return_value=""),
+            patch.object(
+                prediction_engine, "_predict_match_with_review_model",
+                side_effect=RuntimeError("latest model failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "latest model failed"):
+                prediction_engine.predict_match("M1")
+
+        self.assertEqual(collection_repository.list_prediction_runs("M1", limit=None), [])
+        self.assertIsNone(collection_repository.get_feedback_log(old_run))
+        self.assertIsNotNone(collection_repository.get_prediction_run(keep_run))
+        self.assertEqual(collection_repository.get_match("M1")["actual_result"], "home")
+        self.assertEqual(collection_repository.get_match("M1")["actual_score"], "2-1")
+
+    def test_failed_latest_batch_prediction_clears_only_selected_results(self) -> None:
+        issue = "20261220"
+        runs = {}
+        for match_id in ("M1", "M2", "KEEP"):
+            self.insert_match(match_id, issue=issue, match_time="2026-12-20 20:00:00")
+            run_id = self.insert_run(match_id, issue=issue, created_at="2026-12-20 18:00:00")
+            runs[match_id] = run_id
+            prediction_engine.record_feedback(
+                run_id, match_id, "home", actual_score="2-1", result_status="settled",
+            )
+        with (
+            patch.object(
+                prediction_engine, "get_collection_failure_reason",
+                side_effect=lambda row: "采集失败：缺少数据" if row["match_id"] == "M1" else "",
+            ),
+            patch.object(
+                prediction_engine, "_predict_match_with_review_model",
+                side_effect=RuntimeError("latest model failed"),
+            ),
+        ):
+            result = prediction_engine.predict_issue(issue, match_ids=["M1", "M2"])
+
+        self.assertEqual(result["total_matches"], 2)
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertEqual(result["prediction_failed_count"], 1)
+        for match_id in ("M1", "M2"):
+            self.assertEqual(collection_repository.list_prediction_runs(match_id, limit=None), [])
+            self.assertIsNone(collection_repository.get_feedback_log(runs[match_id]))
+            self.assertEqual(collection_repository.get_match(match_id)["actual_score"], "2-1")
+        self.assertIsNotNone(collection_repository.get_prediction_run(runs["KEEP"]))
+        self.assertIsNotNone(collection_repository.get_feedback_log(runs["KEEP"]))
 
     def test_llm_action_gate_vetoes_and_downgrades_actions(self) -> None:
         rejected, reject_reason = prediction_engine._llm_action_gate(

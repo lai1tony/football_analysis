@@ -13,6 +13,13 @@ import prediction_engine
 
 class ReviewModelPredictionTests(unittest.TestCase):
     def setUp(self) -> None:
+        clock = patch("prediction_engine.datetime", wraps=prediction_engine.datetime)
+        mocked_clock = clock.start()
+        mocked_clock.now.return_value = mocked_clock.fromisoformat("2026-12-20 12:00:00")
+        self.addCleanup(clock.stop)
+        cleanup = patch("prediction_engine.clear_prediction_runs", create=True)
+        self.clear_prediction_runs = cleanup.start()
+        self.addCleanup(cleanup.stop)
         self.row = {
             "match_id": "M1",
             "issue": "20261220",

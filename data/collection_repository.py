@@ -3,7 +3,9 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
+from threading import Lock, RLock
 from typing import Any, Callable, TypeVar
 
 
@@ -13,6 +15,8 @@ RECOVERY_DB_PATH = BASE_DIR / "football_data_live.db"
 DB_PATH = PRIMARY_DB_PATH
 READONLY_PRIMARY_URI = f"file:{PRIMARY_DB_PATH.as_posix()}?mode=ro&immutable=1"
 T = TypeVar("T")
+_MATCH_OPERATION_LOCKS: dict[str, Any] = {}
+_MATCH_OPERATION_LOCKS_GUARD = Lock()
 _ACTIVE_RW_PATH: Path | None = None
 DEFAULT_ISSUE_RETENTION_COUNT = 90
 COLLECTION_FAILURE_PREFIX = "采集失败："
@@ -322,6 +326,34 @@ def _ensure_columns(
         conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
 
 
+def serialized_match_operation(operation: Callable[..., T]) -> Callable[..., T]:
+    @wraps(operation)
+    def _run(match_id, *args, **kwargs):
+        with _MATCH_OPERATION_LOCKS_GUARD:
+            lock = _MATCH_OPERATION_LOCKS.setdefault(str(match_id), RLock())
+        with lock:
+            return operation(match_id, *args, **kwargs)
+
+    return _run
+
+
+def _delete_prediction_state(conn: sqlite3.Connection, match_id: str) -> int:
+    for table, column in (("feedback_logs", "prediction_run_id"), ("issue_top_picks", "run_id")):
+        conn.execute(
+            f"DELETE FROM {table} WHERE match_id = ? OR {column} IN "
+            "(SELECT run_id FROM prediction_runs WHERE match_id = ?)",
+            (match_id, match_id),
+        )
+    conn.execute("DELETE FROM strategy_shadow_runs WHERE match_id = ?", (match_id,))
+    cursor = conn.execute("DELETE FROM prediction_runs WHERE match_id = ?", (match_id,))
+    return int(cursor.rowcount or 0)
+
+
+@serialized_match_operation
+def clear_prediction_runs(match_id: str) -> int:
+    return _run_write(lambda conn: _delete_prediction_state(conn, str(match_id)))
+
+
 def _dedup_feedback_logs_inplace(conn: sqlite3.Connection) -> int:
     """Collapse duplicate feedback_logs to one row per match_id.
 
@@ -350,14 +382,16 @@ def _dedup_feedback_logs_inplace(conn: sqlite3.Connection) -> int:
 
 
 def _dedup_feature_snapshots_inplace(conn: sqlite3.Connection) -> int:
-    """Keep the latest and every prediction-referenced feature snapshot.
-
-    ``collect_match`` writes a new snapshot row each time, but predictions only
-    read ``get_latest_feature_snapshot``. Unreferenced older rows are dead
-    weight; rows referenced by ``prediction_runs.feature_snapshot_id`` are the
-    immutable pre-match evidence for those saved predictions and must survive.
-    """
-
+    """Keep only the latest collected snapshot for each match."""
+    conn.execute(
+        """
+        UPDATE prediction_runs SET feature_snapshot_id = 0
+        WHERE feature_snapshot_id > 0
+          AND feature_snapshot_id NOT IN (
+              SELECT MAX(snapshot_id) FROM feature_snapshots GROUP BY match_id
+          )
+        """
+    )
     cursor = conn.execute(
         """
         DELETE FROM feature_snapshots
@@ -366,35 +400,60 @@ def _dedup_feature_snapshots_inplace(conn: sqlite3.Connection) -> int:
             FROM feature_snapshots
             GROUP BY match_id
         )
-          AND snapshot_id NOT IN (
-              SELECT feature_snapshot_id
-              FROM prediction_runs
-              WHERE feature_snapshot_id > 0
-          )
         """
     )
     return int(cursor.rowcount or 0)
 
 
 def _dedup_prediction_runs_inplace(conn: sqlite3.Connection) -> int:
-    """Preserve prediction runs as append-only canonical evidence.
+    """Keep the latest prediction and remove stale dependent records."""
+    for table, column in (("feedback_logs", "prediction_run_id"), ("issue_top_picks", "run_id")):
+        conn.execute(
+            f"DELETE FROM {table} WHERE {column} NOT IN "
+            "(SELECT MAX(run_id) FROM prediction_runs GROUP BY match_id)"
+        )
+    conn.execute(
+        "DELETE FROM strategy_shadow_runs WHERE match_id IN "
+        "(SELECT match_id FROM prediction_runs GROUP BY match_id HAVING COUNT(*) > 1)"
+    )
+    cursor = conn.execute(
+        "DELETE FROM prediction_runs WHERE run_id NOT IN "
+        "(SELECT MAX(run_id) FROM prediction_runs GROUP BY match_id)"
+    )
+    return int(cursor.rowcount or 0)
 
-    Multiple runs for one match are intentional: settlement resolves the last
-    run created before kickoff, while later runs remain non-canonical audit
-    records. Initialization must therefore never collapse them or move existing
-    feedback to a newer post-kickoff run.
-    """
 
-    return 0
+def _dedup_odds_snapshots_inplace(conn: sqlite3.Connection) -> int:
+    """Keep every bookmaker in the latest saved batch of each market."""
+    cursor = conn.execute(
+        """
+        DELETE FROM odds_snapshots
+        WHERE (match_id, market_type, captured_at) NOT IN (
+            SELECT match_id, market_type, captured_at FROM odds_snapshots
+            WHERE odds_snapshot_id IN (
+                SELECT MAX(odds_snapshot_id) FROM odds_snapshots
+                GROUP BY match_id, market_type
+            )
+        )
+        """
+    )
+    return int(cursor.rowcount or 0)
 
 
 def _ensure_indexes(conn: sqlite3.Connection) -> None:
-    # Normalize tables with true one-row constraints before creating indexes.
-    # Prediction runs are append-only and intentionally allow multiple rows per
-    # match so the last pre-kickoff run remains canonical settlement evidence.
-    _dedup_feedback_logs_inplace(conn)
-    _dedup_feature_snapshots_inplace(conn)
+    # Normalize old rows before enforcing latest-only storage.
     _dedup_prediction_runs_inplace(conn)
+    _dedup_feature_snapshots_inplace(conn)
+    _dedup_feedback_logs_inplace(conn)
+    _dedup_odds_snapshots_inplace(conn)
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_prediction_runs_match_id_unique "
+        "ON prediction_runs(match_id)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_feature_snapshots_match_id_unique "
+        "ON feature_snapshots(match_id)"
+    )
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_feedback_logs_prediction_run_unique
@@ -1011,6 +1070,8 @@ def _delete_matches_by_ids(conn: sqlite3.Connection, match_ids: list[str]) -> in
     )
     conn.execute(f"DELETE FROM prediction_runs WHERE match_id IN ({placeholders})", tuple(match_ids))
     conn.execute(f"DELETE FROM feature_snapshots WHERE match_id IN ({placeholders})", tuple(match_ids))
+    conn.execute(f"DELETE FROM odds_snapshots WHERE match_id IN ({placeholders})", tuple(match_ids))
+    conn.execute(f"DELETE FROM strategy_shadow_runs WHERE match_id IN ({placeholders})", tuple(match_ids))
     conn.execute(f"DELETE FROM analyses WHERE match_id IN ({placeholders})", tuple(match_ids))
     cursor = conn.execute(f"DELETE FROM matches WHERE match_id IN ({placeholders})", tuple(match_ids))
     return int(cursor.rowcount or 0)
@@ -1129,14 +1190,14 @@ def save_analysis(analysis: dict) -> None:
 
 def save_failed_analysis(match_id: str, remarks: str, failed_at: str) -> None:
     def _operation(conn: sqlite3.Connection) -> None:
+        _delete_prediction_state(conn, match_id)
+        conn.execute("DELETE FROM feature_snapshots WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM odds_snapshots WHERE match_id = ?", (match_id,))
+        conn.execute("DELETE FROM analyses WHERE match_id = ?", (match_id,))
         conn.execute(
             """
             INSERT INTO analyses (match_id, collected_at, collection_quality_summary, remarks)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(match_id) DO UPDATE SET
-                collected_at=excluded.collected_at,
-                collection_quality_summary=excluded.collection_quality_summary,
-                remarks=excluded.remarks
             """,
             (match_id, failed_at, "", remarks),
         )
@@ -1146,22 +1207,12 @@ def save_failed_analysis(match_id: str, remarks: str, failed_at: str) -> None:
 
 def save_feature_snapshot(snapshot: dict[str, Any]) -> int:
     def _operation(conn: sqlite3.Connection) -> int:
-        # Keep snapshots already referenced by saved prediction runs as
-        # immutable pre-match evidence. Only unreferenced older collection
-        # snapshots are safe to replace.
         match_id = snapshot.get("match_id")
         if match_id:
+            _delete_prediction_state(conn, str(match_id))
             conn.execute(
-                """
-                DELETE FROM feature_snapshots
-                WHERE match_id = ?
-                  AND snapshot_id NOT IN (
-                      SELECT feature_snapshot_id
-                      FROM prediction_runs
-                      WHERE match_id = ? AND feature_snapshot_id > 0
-                  )
-                """,
-                (match_id, match_id),
+                "DELETE FROM feature_snapshots WHERE match_id = ?",
+                (match_id,),
             )
         cursor = conn.execute(
             """
@@ -1702,6 +1753,7 @@ def save_prediction_run(run: dict) -> int:
         payload.setdefault("handicap_fractional_kelly_fraction", 0.0)
         payload.setdefault("handicap_suggested_stake_pct", 0.0)
         if match_id:
+            _delete_prediction_state(conn, match_id)
             conn.execute(
                 """
                 DELETE FROM issue_top_picks
@@ -2000,6 +2052,12 @@ _PREDICTION_RUN_MUTABLE_FIELDS = {
     "predicted_score_model_name": str,
     "predicted_score_raw": str,
     "quant_score_candidates": str,
+    "over_under_line": float,
+    "over_under_prediction": str,
+    "over_under_prediction_status": str,
+    "over_under_prediction_reason": str,
+    "over_under_prediction_raw": str,
+    "over_under_prediction_model_name": str,
 }
 
 
@@ -2009,7 +2067,9 @@ def update_prediction_run_fields(run_id: int, updates: dict[str, Any]) -> None:
         if field_name not in updates:
             continue
         value = updates[field_name]
-        if caster is float:
+        if field_name == "over_under_line" and value is None:
+            filtered_items.append((field_name, None))
+        elif caster is float:
             filtered_items.append((field_name, float(value or 0.0)))
         elif caster is int:
             filtered_items.append((field_name, int(value or 0)))
@@ -2299,6 +2359,8 @@ def list_backtest_rows(
             LEFT JOIN analyses a ON a.match_id = f.match_id
             JOIN matches m ON m.match_id = f.match_id
             WHERE COALESCE(f.roi_source, '') <> 'prediction_only'
+              AND COALESCE(p.strategy_version, '') <> 'review_model_post_match_v1'
+              AND COALESCE(p.handicap_strategy_version, '') <> 'review_model_post_match_v1'
             ORDER BY f.feedback_id DESC
             """
         ).fetchall()
@@ -2470,6 +2532,10 @@ def save_odds_snapshots(snapshots: list[dict[str, Any]]) -> int:
         return 0
 
     def _operation(conn: sqlite3.Connection) -> int:
+        conn.executemany(
+            "DELETE FROM odds_snapshots WHERE match_id = ? AND market_type = ?",
+            sorted({(item["match_id"], item["market_type"]) for item in snapshots}),
+        )
         conn.executemany(
             """
             INSERT INTO odds_snapshots (
@@ -2777,7 +2843,15 @@ def get_feedback_summary(
         if current_strategy_only:
             filters.append("COALESCE(p.effective_action_source, '') = 'target_batch_strategy'")
             filters.append("COALESCE(p.handicap_reason, '') LIKE '透明市场逐场策略：%'")
-        legacy_filters = ["COALESCE(f.roi_source, '') <> 'prediction_only'", *filters]
+        historical_filter = (
+            "(COALESCE(p.strategy_version, '') = 'review_model_post_match_v1' "
+            "OR COALESCE(p.handicap_strategy_version, '') = 'review_model_post_match_v1')"
+        )
+        legacy_filters = [
+            "COALESCE(f.roi_source, '') <> 'prediction_only'",
+            "NOT " + historical_filter,
+            *filters,
+        ]
         query += "\n                WHERE " + "\n                  AND ".join(legacy_filters)
 
         query += """
@@ -2797,6 +2871,7 @@ def get_feedback_summary(
         row = conn.execute(query, tuple(params)).fetchone()
         review_filters = [
             "COALESCE(f.roi_source, '') = 'prediction_only'",
+            "NOT " + historical_filter,
             "("
             "COALESCE(p.effective_action_source, '') = 'review_model' "
             "OR COALESCE(p.strategy_version, '') = 'review_model_v1' "
@@ -2804,8 +2879,7 @@ def get_feedback_summary(
             ")",
             *filters,
         ]
-        review_row = conn.execute(
-            """
+        review_query = """
             SELECT
                 COUNT(*) AS review_model_matches,
                 IFNULL(SUM(CASE WHEN f.hit_recommendation = 1 THEN 1 ELSE 0 END), 0)
@@ -2830,42 +2904,57 @@ def get_feedback_summary(
             FROM feedback_logs f
             JOIN prediction_runs p ON p.run_id = f.prediction_run_id
             WHERE """
-            + "\n              AND ".join(review_filters),
+        review_row = conn.execute(
+            review_query + "\n              AND ".join(review_filters),
             tuple(params),
         ).fetchone()
-        over_under_rows = conn.execute(
-            """
-            SELECT p.over_under_line, p.over_under_prediction, f.actual_score
-            FROM feedback_logs f
-            JOIN prediction_runs p ON p.run_id = f.prediction_run_id
-            WHERE """
-            + "\n              AND ".join([
-                *review_filters,
-                "p.over_under_prediction_status = 'completed'",
-                "p.over_under_prediction IN ('over', 'under')",
-            ]),
+        historical_row = conn.execute(
+            review_query + "\n              AND ".join([historical_filter, *filters]),
             tuple(params),
-        ).fetchall()
-        review_model_over_under_samples = 0
-        review_model_over_under_hits = 0
-        review_model_over_under_pushes = 0
-        for over_under_row in over_under_rows:
-            try:
-                line = float(over_under_row["over_under_line"])
-            except (TypeError, ValueError):
-                continue
-            score = re.fullmatch(r"\s*(\d+)\s*[-:：]\s*(\d+)\s*", str(over_under_row["actual_score"] or ""))
-            if not score or line < 0 or not (line * 4).is_integer():
-                continue
-            state = settlement_state(
-                int(score[1]) + int(score[2]), 0, -line,
-                "home" if over_under_row["over_under_prediction"] == "over" else "away",
-            )
-            if state == "push":
-                review_model_over_under_pushes += 1
-            else:
-                review_model_over_under_samples += 1
-                review_model_over_under_hits += state in {"full_win", "half_win"}
+        ).fetchone()
+        over_under_counts = {}
+        for prefix, totals_filters in (
+            ("review_model", review_filters),
+            ("historical_review", [historical_filter, *filters]),
+        ):
+            over_under_rows = conn.execute(
+                """
+                SELECT p.over_under_line, p.over_under_prediction, f.actual_score
+                FROM feedback_logs f
+                JOIN prediction_runs p ON p.run_id = f.prediction_run_id
+                WHERE """
+                + "\n                  AND ".join([
+                    *totals_filters,
+                    "p.over_under_prediction_status = 'completed'",
+                    "p.over_under_prediction IN ('over', 'under')",
+                ]),
+                tuple(params),
+            ).fetchall()
+            counts = {"samples": 0, "hits": 0, "pushes": 0}
+            for over_under_row in over_under_rows:
+                try:
+                    line = float(over_under_row["over_under_line"])
+                except (TypeError, ValueError):
+                    continue
+                score = re.fullmatch(r"\s*(\d+)\s*[-:：]\s*(\d+)\s*", str(over_under_row["actual_score"] or ""))
+                if not score or line < 0 or not (line * 4).is_integer():
+                    continue
+                state = settlement_state(
+                    int(score[1]) + int(score[2]), 0, -line,
+                    "home" if over_under_row["over_under_prediction"] == "over" else "away",
+                )
+                if state == "push":
+                    counts["pushes"] += 1
+                else:
+                    counts["samples"] += 1
+                    counts["hits"] += state in {"full_win", "half_win"}
+            over_under_counts[prefix] = counts
+        review_model_over_under_samples = over_under_counts["review_model"]["samples"]
+        review_model_over_under_hits = over_under_counts["review_model"]["hits"]
+        review_model_over_under_pushes = over_under_counts["review_model"]["pushes"]
+        historical_review_over_under_samples = over_under_counts["historical_review"]["samples"]
+        historical_review_over_under_hits = over_under_counts["historical_review"]["hits"]
+        historical_review_over_under_pushes = over_under_counts["historical_review"]["pushes"]
         total = int(row["total"] or 0)
         hits = int(row["hits"] or 0)
         total_roi = float(row["total_roi"] or 0.0)
@@ -2879,6 +2968,11 @@ def get_feedback_summary(
         review_model_handicap_samples = int(review_row["review_model_handicap_samples"] or 0)
         review_model_handicap_hits = int(review_row["review_model_handicap_hits"] or 0)
         review_model_handicap_pushes = int(review_row["review_model_handicap_pushes"] or 0)
+        historical_review_matches = int(historical_row["review_model_matches"] or 0)
+        historical_review_wdl_hits = int(historical_row["review_model_wdl_hits"] or 0)
+        historical_review_handicap_samples = int(historical_row["review_model_handicap_samples"] or 0)
+        historical_review_handicap_hits = int(historical_row["review_model_handicap_hits"] or 0)
+        historical_review_handicap_pushes = int(historical_row["review_model_handicap_pushes"] or 0)
         misses = max(total - hits, 0)
         hit_rate = (hits / total) if total else 0.0
         avg_roi = (total_roi / total) if total else 0.0
@@ -2923,6 +3017,26 @@ def get_feedback_summary(
                 else 0.0
             ),
             "review_model_over_under_pushes": review_model_over_under_pushes,
+            "historical_review_matches": historical_review_matches,
+            "historical_review_wdl_hits": historical_review_wdl_hits,
+            "historical_review_wdl_hit_rate": (
+                historical_review_wdl_hits / historical_review_matches
+                if historical_review_matches else 0.0
+            ),
+            "historical_review_handicap_samples": historical_review_handicap_samples,
+            "historical_review_handicap_hits": historical_review_handicap_hits,
+            "historical_review_handicap_pushes": historical_review_handicap_pushes,
+            "historical_review_handicap_hit_rate": (
+                historical_review_handicap_hits / historical_review_handicap_samples
+                if historical_review_handicap_samples else 0.0
+            ),
+            "historical_review_over_under_samples": historical_review_over_under_samples,
+            "historical_review_over_under_hits": historical_review_over_under_hits,
+            "historical_review_over_under_pushes": historical_review_over_under_pushes,
+            "historical_review_over_under_hit_rate": (
+                historical_review_over_under_hits / historical_review_over_under_samples
+                if historical_review_over_under_samples else 0.0
+            ),
         }
 
     return _run_read(_operation)

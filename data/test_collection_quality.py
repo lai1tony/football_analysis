@@ -2435,8 +2435,9 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
         mock_save_analysis.assert_not_called()
         mock_save_snapshot.assert_not_called()
         row = collection_repository.get_match_analysis("M1")
-        self.assertEqual(row["collection_status"], "uncollected")
-        self.assertIsNone(row["collected_at"])
+        self.assertEqual(row["collection_status"], "failed")
+        self.assertTrue(row["collected_at"])
+        self.assertEqual(row["remarks"], "采集失败：网络异常")
 
     def test_collect_match_marks_missing_required_dimension_and_stats_failed(self) -> None:
         self.insert_match()
@@ -2828,20 +2829,6 @@ class CollectionQualityWebTests(unittest.TestCase):
             patch.object(web_app_module, "get_canonical_prediction_run", return_value=None),
             patch.object(web_app_module, "get_collection_stats", return_value={"total_matches": 1, "success_analyses": 0, "failed_analyses": 1}),
             patch.object(web_app_module, "get_feedback_summary", return_value={"total_predictions": 0, "hit_predictions": 0, "miss_predictions": 0, "hit_rate": 0.0, "total_roi": 0.0, "avg_roi": 0.0}),
-            patch.object(web_app_module, "summarize_backtest", return_value={"total_settled": 0, "message": "暂无样本"}),
-            patch.object(web_app_module, "list_backtest_rows", return_value=[]),
-            patch.object(
-                web_app_module,
-                "get_learning_overview",
-                return_value={
-                    "retention_issue_count": 90,
-                    "settled_samples": 0,
-                    "action_samples": 0,
-                    "active_profile": None,
-                    "latest_candidate": None,
-                    "recent_profiles": [],
-                },
-            ),
             patch.object(web_app_module, "build_sections", return_value=[]),
         ):
             response = client.get("/?match_id=M1&issue=20260429")

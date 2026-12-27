@@ -56,11 +56,13 @@ from feature_engine import extract_asian_handicap, format_handicap_magnitude
 from source_500_client import LIVE_SELECTABLE_URL
 from handicap_transparent_market_strategy import METRICS as HANDICAP_TRANSPARENT_MARKET_METRICS
 from handicap_transparent_market_strategy import STRATEGY_KEY as HANDICAP_TRANSPARENT_MARKET_STRATEGY_KEY
+from prediction_engine import REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+from asian_handicap_math import settlement_state
 
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261226-03"
+APP_VERSION = "Ver20261227-02"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 
@@ -298,6 +300,10 @@ def _decorate_prediction_run(row, analysis=None):
     if row is None:
         return None
     data = dict(row)
+    data["historical_analysis"] = (
+        data.get("strategy_version") == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+        or data.get("handicap_strategy_version") == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+    )
     items = []
     raw_payload = _parse_json_object(data.get("predicted_score_raw", ""))
     for key, label in (
@@ -369,7 +375,7 @@ def _decorate_prediction_run(row, analysis=None):
     settled = bool(current.get("actual_result") or data.get("settled_at") or current.get("result_status") == "settled")
     current_quote = None
     unavailable_quote = False
-    if current and not settled:
+    if current and not settled and not data["historical_analysis"]:
         kickoff_at = _normalized_kickoff_at(
             current.get("kickoff_at") or current.get("match_time"),
             issue=current.get("issue"),
@@ -419,6 +425,19 @@ def _decorate_prediction_run(row, analysis=None):
             data["handicap_display_home_odds"] = current_quote["current_home_odds"]
             data["handicap_display_away_odds"] = current_quote["current_away_odds"]
         data["handicap_prediction_notice"] = "旧预测盘口与当前采集报价不一致，请重新预测；当前展示采集报价，旧预测记录保留。" if current_quote else "旧预测盘口无效，当前缺少完整公司报价，请补充采集后重新预测。"
+    if data["historical_analysis"]:
+        data["handicap_display_line_title"] = "赛后采集盘口"
+        data["handicap_prediction_notice"] = "赛后复盘分析，使用赛后采集资料；结算结果单独统计。"
+    data["over_under_settlement_label"] = "未结算"
+    score = str(current.get("actual_score", "") or "").replace(":", "-").replace("：", "-").split("-")
+    if data.get("over_under_prediction_status") == "completed" and data.get("over_under_prediction") in {"over", "under"}:
+        try:
+            line = float(data["over_under_line"])
+            if len(score) == 2 and all(part.strip().isdigit() for part in score) and line > 0 and (line * 4).is_integer():
+                state = settlement_state(sum(map(int, score)), 0, -line, "home" if data["over_under_prediction"] == "over" else "away")
+                data["over_under_settlement_label"] = {"full_win": "赢", "half_win": "赢半", "push": "走盘", "half_loss": "输半", "full_loss": "输"}[state]
+        except (TypeError, ValueError):
+            pass
     return data
 
 
@@ -643,6 +662,12 @@ def index():
             else get_canonical_prediction_run(match_id)
         )
         if prediction is None:
+            continue
+        if (
+            prediction["strategy_version"] == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+            or prediction["handicap_strategy_version"] == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+        ):
+            match["prediction_miss_label"] = "赛后复盘"
             continue
         feedback = (
             canonical_feedback

@@ -457,6 +457,25 @@
       </section>
 
       {% if current %}
+      {% if prediction_result_summary.get('historical_review_matches', 0) %}
+      <section class="section-card">
+        <div class="section-title">历史复盘结算统计</div>
+        <div class="prediction-shell-title-note">使用赛后采集资料生成的分析结果，单独对照实际赛果，不计入赛前预测统计或学习样本。</div>
+        <div class="prediction-result-grid">
+          <div class="prediction-result-stat"><span>胜平负样本</span><strong>{{ prediction_result_summary.get('historical_review_matches', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>胜平负命中</span><strong>{{ prediction_result_summary.get('historical_review_wdl_hits', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>胜平负命中率</span><strong>{{ '%.1f'|format(prediction_result_summary.get('historical_review_wdl_hit_rate', 0) * 100) }}%</strong></div>
+          <div class="prediction-result-stat"><span>让球样本</span><strong>{{ prediction_result_summary.get('historical_review_handicap_samples', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>让球命中</span><strong>{{ prediction_result_summary.get('historical_review_handicap_hits', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>让球命中率</span><strong>{{ '%.1f'|format(prediction_result_summary.get('historical_review_handicap_hit_rate', 0) * 100) }}%</strong></div>
+          <div class="prediction-result-stat"><span>让球走盘</span><strong>{{ prediction_result_summary.get('historical_review_handicap_pushes', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>大小球样本</span><strong>{{ prediction_result_summary.get('historical_review_over_under_samples', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>大小球命中</span><strong>{{ prediction_result_summary.get('historical_review_over_under_hits', 0) }}</strong></div>
+          <div class="prediction-result-stat"><span>大小球命中率</span><strong>{{ '%.1f'|format(prediction_result_summary.get('historical_review_over_under_hit_rate', 0) * 100) }}%</strong></div>
+          <div class="prediction-result-stat"><span>大小球走盘</span><strong>{{ prediction_result_summary.get('historical_review_over_under_pushes', 0) }}</strong></div>
+        </div>
+      </section>
+      {% endif %}
       <div class="collection-status-bar">
         <div class="collection-status collection-status-{{ current_status }}" id="collectionStatus">
           <span class="status-dot"></span>
@@ -602,7 +621,7 @@
             </div>
           </div>
 
-          {% if canonical_review_model and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
+          {% if canonical_review_model and not canonical_prediction.get('historical_analysis') and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
           <div class="wdl-miss-banner">
             <strong>胜平负未命中</strong>
             <span>预测 {{ settlement_outcome_labels.get(canonical_prediction.get('recommended_outcome'), '暂无预测') }}，实际 {{ settlement_outcome_labels.get(canonical_feedback['actual_result'], canonical_feedback['actual_result']) }}{% if canonical_feedback['actual_score'] %}（{{ canonical_feedback['actual_score'] }}）{% endif %}</span>
@@ -803,9 +822,9 @@
 
       <section class="section-card prediction-shell">
         <div class="section-title prediction-shell-title">
-          <div>复核模型独立预测</div>
+          <div>{{ '赛后复盘分析' if latest_prediction and latest_prediction.get('historical_analysis') else '复核模型独立预测' }}</div>
           <div class="prediction-shell-title-note">模型根据本场采集数据独立预测胜平负与让球方向；胜平负编码为 3=主胜、1=平局、0=主负。</div>
-          <div class="prediction-shell-title-note prediction-shell-title-note-muted">只统计命中率、预测样本和让球走盘，不计算 ROI，也不产生下注建议。</div>
+          <div class="prediction-shell-title-note prediction-shell-title-note-muted">{{ '使用赛后采集资料，可对照赛果结算，单独计入历史复盘统计。' if latest_prediction and latest_prediction.get('historical_analysis') else '只统计命中率、预测样本和让球走盘，不计算 ROI，也不产生下注建议。' }}</div>
         </div>
         {% if latest_prediction %}
         {% set outcome_labels = {'home': '主胜', 'draw': '平局', 'away': '主负'} %}
@@ -814,7 +833,7 @@
         {% set review_model_run = latest_prediction.get('effective_action_source') == 'review_model' or latest_prediction.get('strategy_version') == 'review_model_v1' %}
         {% if review_model_run %}
         {% set latest_outcome = latest_prediction.get('recommended_outcome', '') %}
-        {% set latest_wdl_missed = canonical_review_model and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
+        {% set latest_wdl_missed = not latest_prediction.get('historical_analysis') and canonical_review_model and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
         {% set handicap_side_labels = {'home': '主队', 'away': '客队'} %}
         <div class="prediction-shell-body">
           {% if latest_wdl_missed %}
@@ -857,6 +876,7 @@
               <div class="prediction-sub">大小球盘口待补充</div>
               {% endif %}
               <div class="prediction-sub">模型：{{ latest_prediction.get('over_under_prediction_model_name') or '-' }}</div>
+              {% if latest_prediction.get('historical_analysis') %}<div class="prediction-sub">大小球结算：{{ latest_prediction.get('over_under_settlement_label') }}</div>{% endif %}
             </div>
           </div>
           <div class="prediction-review-note prediction-review-pill-completed">
@@ -871,7 +891,7 @@
             <div><strong>大小球依据：</strong>{{ latest_prediction.get('over_under_prediction_reason') or '尚未生成大小球预测。' }}</div>
           </div>
           <div class="run-history-card prediction-detail-block">
-            <div class="report-header">{{ '本场旧预测记录（待重新预测）' if latest_prediction.get('handicap_prediction_stale') else '本场最新预测记录' }}</div>
+            <div class="report-header">{{ '本场赛后复盘记录' if latest_prediction.get('historical_analysis') else ('本场旧预测记录（待重新预测）' if latest_prediction.get('handicap_prediction_stale') else '本场最新预测记录') }}</div>
             <div class="run-history-list">
               <div class="run-history-item">
                 <div>

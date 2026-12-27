@@ -27,6 +27,7 @@ from asian_handicap_math import (
     settlement_state as handicap_settlement_state,
 )
 from collection_repository import (
+    clear_prediction_runs,
     expire_pending_manual_reviews,
     get_best_executable_handicap_odds,
     get_feedback_log,
@@ -49,6 +50,7 @@ from collection_repository import (
     list_strategy_shadow_runs,
     save_feature_snapshot,
     save_prediction_run,
+    serialized_match_operation,
     supersede_pending_manual_reviews,
     update_prediction_run_fields,
     upsert_match_results,
@@ -107,6 +109,7 @@ HANDICAP_INDEPENDENT_SHADOW_STRATEGY_VERSION = (
     "independent_market_logit_prob_share100_window120_ev-020_shadow_v2"
 )
 REVIEW_MODEL_STRATEGY_VERSION = "review_model_v1"
+REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION = "review_model_post_match_v1"
 MARKET_SHRINK_ALPHA_CANDIDATES = (0.10, 0.20, 0.30, 0.40, 0.50)
 MARKET_SHRINK_FREEZE_ISSUES = 6
 MARKET_SHRINK_MIN_HISTORY_ISSUES = 18
@@ -3991,7 +3994,9 @@ def _parse_review_model_prediction_payload(
     }
 
 
-def run_review_model_prediction(row: Mapping[str, Any]) -> dict[str, Any]:
+def run_review_model_prediction(
+    row: Mapping[str, Any], *, allow_historical: bool = False, prediction_at: str | None = None,
+) -> dict[str, Any]:
     if not _llm_review_globally_enabled():
         raise RuntimeError("复核模型已关闭，当前不会生成模型预测")
 
@@ -4011,12 +4016,25 @@ def run_review_model_prediction(row: Mapping[str, Any]) -> dict[str, Any]:
         _row_field(row, "kickoff_at", "") or _row_field(row, "match_time", ""),
         issue=_row_field(row, "issue", ""), reference_time=captured_at,
     )
-    if not collection_service._is_pre_match_capture(captured_at, kickoff_at):
-        raise RuntimeError("复核模型预测失败：亚盘缺少有效赛前公司报价，请重新采集")
+    historical_analysis = False
+    if allow_historical:
+        try:
+            prediction_time = datetime.fromisoformat(prediction_at) if prediction_at else datetime.now()
+            captured_time = datetime.fromisoformat(captured_at)
+            kickoff_time = datetime.fromisoformat(kickoff_at)
+        except (TypeError, ValueError):
+            raise RuntimeError("历史复盘失败：缺少有效开赛时间或亚盘快照时间") from None
+        if captured_time > prediction_time or kickoff_time > prediction_time:
+            raise RuntimeError("历史复盘失败：开赛时间或亚盘报价晚于预测时间")
+        historical_analysis = True
+    if not historical_analysis and not collection_service._is_pre_match_capture(captured_at, kickoff_at):
+        raise RuntimeError("复核模型预测失败：亚盘缺少有效赛前公司报价；赛后采集需使用历史复盘分析")
     if not collection_service.has_parseable_asian_handicap_summary(
         handicap_summary
     ):
         raise RuntimeError("复核模型预测失败：采集的亚盘摘要缺少可解析的盘口或水位")
+    if historical_analysis:
+        collected_data["analysis_context"] = "赛后复盘：使用赛后采集资料，仅作分析，不作为赛前预测或执行依据。"
 
     try:
         outcome_messages = _build_openai_messages(
@@ -4060,7 +4078,9 @@ def run_review_model_prediction(row: Mapping[str, Any]) -> dict[str, Any]:
         result["handicap_raw"] = handicap_raw[:5000]
         result["raw"] = json.dumps({
             "outcome": result["wdl_raw"], "handicap": result["handicap_raw"],
+            "historical_analysis": historical_analysis,
         }, ensure_ascii=False)
+        result["historical_analysis"] = historical_analysis
         return result
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"复核模型预测失败：{str(exc)[:240]}") from exc
@@ -4095,14 +4115,16 @@ def _parse_review_model_over_under_response(raw_text: str) -> dict[str, Any]:
 
 
 def run_review_model_over_under_prediction(
-    row: Mapping[str, Any], *, prediction_at: str | None = None,
+    row: Mapping[str, Any], *, prediction_at: str | None = None, allow_historical: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "skipped", "prediction": "", "line": None,
         "reason": "缺少有效赛前大小球单公司盘口，请重新采集。", "raw": "", "model_name": "",
     }
     collected_data = collection_service.collected_match_data(row)
-    quote = collection_service.parse_over_under_summary(collected_data.get("over_under_summary", ""))
+    quote = collection_service.parse_over_under_summary(
+        collected_data.get("over_under_summary", ""), allow_historical=allow_historical,
+    )
     if not quote:
         return result
     if quote["source_url"] != f"https://odds.500.com/fenxi/daxiao-{_row_field(row, 'match_id', '')}.shtml":
@@ -4116,13 +4138,16 @@ def run_review_model_over_under_prediction(
     try:
         if (
             datetime.fromisoformat(quote["captured_at"]) > datetime.fromisoformat(prediction_at)
-            or not collection_service._is_pre_match_capture(quote["captured_at"], kickoff_at)
+            or (allow_historical and datetime.fromisoformat(kickoff_at) > datetime.fromisoformat(prediction_at))
+            or (not allow_historical and not collection_service._is_pre_match_capture(quote["captured_at"], kickoff_at))
         ):
             result["reason"] = "大小球报价晚于预测时间或不属于有效赛前报价，请重新采集。"
             return result
     except (TypeError, ValueError):
         return result
     result["line"] = quote["current_line"]
+    if allow_historical:
+        collected_data["analysis_context"] = "赛后复盘：使用赛后采集资料，独立判断大小球，结算结果单独统计。"
     if not _llm_review_globally_enabled():
         result["reason"] = "复核模型已关闭，大小球未预测。"
         return result
@@ -5695,6 +5720,17 @@ def _build_review_model_run_payload(
             "algo_suggested_stake_pct": 0.0,
         }
     )
+    if prediction.get("historical_analysis"):
+        notice = "赛后复盘：使用赛后采集资料，不计入赛前预测命中率或学习样本。"
+        payload.update({
+            "risk_level": "赛后复盘",
+            "strategy_version": REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION,
+            "handicap_strategy_version": REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION,
+            "eligibility_reason": notice,
+            "handicap_eligibility_reason": notice,
+            "final_resolution_reason": notice,
+            "final_report": notice + payload["final_report"],
+        })
     if over_under_prediction is not None:
         totals = over_under_prediction
         payload.update({
@@ -5731,6 +5767,11 @@ def _predict_match_with_review_model(
     source_summary = collection_service.build_asian_handicap_summary_from_snapshots(
         snapshots, kickoff_at=kickoff_at,
     )
+    allow_historical = collection_service._is_pre_match_capture(kickoff_at, created_at)
+    if not source_summary and allow_historical:
+        source_summary = collection_service.build_asian_handicap_summary_from_snapshots(
+            snapshots, kickoff_at=kickoff_at, allow_historical=True,
+        )
     if source_summary:
         data["asian_handicap_summary"] = source_summary
     else:
@@ -5745,13 +5786,17 @@ def _predict_match_with_review_model(
         current_step="复核模型预测",
         message=f"正在根据采集数据预测：{match_label}",
     )
-    prediction = run_review_model_prediction(data)
+    prediction = run_review_model_prediction(data, allow_historical=allow_historical, prediction_at=created_at)
+    historical_analysis = bool(prediction.get("historical_analysis"))
+    execution_status = "historical_analysis" if historical_analysis else "executable"
     _emit_progress(
         progress_callback,
         current_step="大小球独立预测",
         message=f"正在根据全部采集数据和真实大小球盘口独立预测：{match_label}",
     )
-    over_under_prediction = run_review_model_over_under_prediction(data, prediction_at=created_at)
+    over_under_prediction = run_review_model_over_under_prediction(
+        data, prediction_at=created_at, allow_historical=allow_historical,
+    )
     run_payload = _build_review_model_run_payload(
         data, prediction, created_at, over_under_prediction=over_under_prediction,
     )
@@ -5774,8 +5819,8 @@ def _predict_match_with_review_model(
             "recommendation": "观望",
             "recommended_outcome": outcome,
             "stake_pct": 0.0,
-            "risk_level": "仅统计",
-            "resolution_reason": "复核模型独立预测；仅统计命中率。",
+            "risk_level": run_payload["risk_level"],
+            "resolution_reason": run_payload["final_resolution_reason"],
         },
         "handicap_risk": {
             "recommendation": "观望",
@@ -5801,7 +5846,7 @@ def _predict_match_with_review_model(
             "effective_stake_pct": 0.0,
             "effective_action_source": "review_model",
             "manual_review_status": "not_required",
-            "execution_status": "executable",
+            "execution_status": execution_status,
         },
         "llm": {
             "provider": "review_model",
@@ -5810,7 +5855,8 @@ def _predict_match_with_review_model(
         },
         "report": run_payload["final_report"],
         "status_message": (
-            f"复核模型预测完成：{match_label}，胜平负与让球结果仅用于命中率统计；"
+            (f"赛后复盘完成：{match_label}，不计入赛前预测命中率；" if historical_analysis else
+             f"复核模型预测完成：{match_label}，胜平负与让球结果仅用于命中率统计；") +
             f"大小球{'已完成' if over_under_prediction['status'] == 'completed' else ('预测失败' if over_under_prediction['status'] == 'failed' else '未预测')}。"
         ),
         "status_level": "warning" if over_under_prediction["status"] == "failed" else "success",
@@ -5823,12 +5869,13 @@ def _predict_match_with_review_model(
         "handicap_independent_shadow": _empty_handicap_independent_shadow_application(
             str(data.get("issue", "") or "")
         ),
-        "execution_status": "executable",
+        "execution_status": execution_status,
         "effective_recommendation": "观望",
         "effective_stake_pct": 0.0,
     }
 
 
+@serialized_match_operation
 def predict_match(
     match_id: str,
     ensure_collected: bool = False,
@@ -5837,6 +5884,7 @@ def predict_match(
     use_llm: bool = True,
 ) -> dict[str, Any]:
     init_db()
+    clear_prediction_runs(match_id)
     expire_pending_manual_reviews(match_id=match_id)
     row = get_match_analysis(match_id)
     if row is None:
@@ -6120,6 +6168,7 @@ def predict_issue(
         match_label = f"{row['home_team']} vs {row['away_team']}"
         collection_failure_reason = get_collection_failure_reason(row)
         if collection_failure_reason:
+            clear_prediction_runs(str(row["match_id"]))
             skipped_entry = {
                 "match_id": row["match_id"],
                 "match_label": match_label,
@@ -6559,23 +6608,13 @@ def _resolve_canonical_prediction_run(match_row: Mapping[str, Any]) -> tuple[Map
     if match_datetime is None:
         return None, "比赛时间无法解析"
 
-    runs = list_prediction_runs(match_id, limit=None)
+    runs = list_prediction_runs(match_id, limit=1)
     if not runs:
         return None, "未找到预测记录"
-
-    latest_parseable_run = None
-    for run in runs:
-        created_at = _parse_run_created_at(_row_field(run, "created_at", ""))
-        if created_at is None:
-            continue
-        if latest_parseable_run is None:
-            latest_parseable_run = run
-        if created_at <= match_datetime:
-            return run, ""
-
-    if latest_parseable_run is not None:
-        return latest_parseable_run, ""
-    return None, "预测记录时间不可解析"
+    latest_run = runs[0]
+    if _parse_run_created_at(_row_field(latest_run, "created_at", "")) is None:
+        return None, "预测记录时间不可解析"
+    return latest_run, ""
 
 
 def get_canonical_prediction_run(match_id: str) -> Mapping[str, Any] | None:
@@ -6823,7 +6862,7 @@ def record_feedback(
         raise RuntimeError(f"该场无法结算：{canonical_reason}")
     if int(_row_field(canonical_run, "run_id", 0) or 0) != int(prediction_run_id):
         raise RuntimeError(
-            "只能结算该场赛前最后一条预测，"
+            "只能结算该场最新一条预测，"
             f"当前应结算 run_id={_row_field(canonical_run, 'run_id', 0)}"
         )
 

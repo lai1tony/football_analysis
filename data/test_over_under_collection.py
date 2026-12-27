@@ -113,11 +113,11 @@ class OverUnderCollectionTests(unittest.TestCase):
         with ExitStack() as stack:
             for name, value in return_values.items():
                 stack.enter_context(patch.object(cs, name, return_value=value))
-            for name in ("update_match_kickoff_at", "save_odds_snapshots", "apply_unified_collection_strategy", "save_feature_snapshot"):
+            for name in ("save_failed_analysis", "update_match_kickoff_at", "save_odds_snapshots", "apply_unified_collection_strategy", "save_feature_snapshot"):
                 stack.enter_context(patch.object(cs, name))
             stack.enter_context(patch.object(cs, "serialize_match", return_value=match))
             clock = stack.enter_context(patch.object(cs, "datetime", wraps=datetime))
-            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
+            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
             kwargs = {"side_effect": fetch_result} if isinstance(fetch_result, Exception) else {"return_value": fetch_result}
             fetch = stack.enter_context(patch.object(cs, "fetch_html", **kwargs))
             save = stack.enter_context(patch.object(cs, "save_analysis"))
