@@ -1,34 +1,19 @@
-"""Understat team-level xG client.
+"""Team-level xG/xGA from Understat, with a free Football Charts fallback.
 
-抓 https://understat.com/league/<LEAGUE>/<SEASON> 页面，从客户端渲染后的
-``<div id="league-chemp">`` 表格里解析每支球队整赛季的 xG/xGA。
-
-设计选择：
-- 抓 *team* 维度，不抓单场。原因：team-level xG 已经对整赛季做了累积，
-  足以表达"两队进攻防守强度"；match-level xG 抓取量大 5-10x 而对
-  forecast 增益边际很小。
-- **强制走 playwright-cli**。understat 在 2025 年改成了客户端渲染：
-  requests 拿到的 HTML 里 ``<div id="league-chemp">`` 永远是空的，
-  必须 JS 跑完才填数据。
-- 缓存到 data/.cache/understat/<league>_<season>.json，TTL 12h。
-- 队名映射放在 team_name_aliases.py，本文件不做匹配。
-
-使用：
-    from source_understat_client import (
-        load_league_xg,
-        get_team_xg_metrics,
-        UNDERSTAT_LEAGUES,
-    )
+The backup must match the requested season and retain provider, source URL,
+and the latest-match date. Both sources share a 12-hour cache.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import requests
 from bs4 import BeautifulSoup
 
 
@@ -36,6 +21,8 @@ BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / ".cache" / "understat"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_TTL = timedelta(hours=12)  # team xG 一天最多更新一次，缓存 12 小时
+FAILURE_COOLDOWN_SECONDS = 60.0
+_LEAGUE_FAILURES: dict[tuple[str, str], tuple[float, str]] = {}
 
 UNDERSTAT_LEAGUES = {
     "EPL": {"slug": "EPL", "label": "英超"},
@@ -44,6 +31,15 @@ UNDERSTAT_LEAGUES = {
     "Bundesliga": {"slug": "Bundesliga", "label": "德甲"},
     "Ligue_1": {"slug": "Ligue_1", "label": "法甲"},
     "RFPL": {"slug": "RFPL", "label": "俄超"},
+}
+
+FOOTBALLCHARTS_LEAGUES = {
+    "EPL": "england/premier-league",
+    "La_liga": "spain/laliga",
+    "Serie_A": "italy/serie-a",
+    "Bundesliga": "germany/bundesliga",
+    "Ligue_1": "france/ligue-1",
+    "RFPL": "russia/premier-league",
 }
 
 
@@ -68,6 +64,10 @@ def _read_cache(league: str, season: str) -> dict[str, Any] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
+    if payload.get("league") != league or str(payload.get("season")) != season:
+        return None
+    if payload.get("provider") not in {"Understat", "Football Charts"}:
+        return None
     fetched_at_text = str(payload.get("fetched_at", "") or "")
     try:
         fetched_at = datetime.strptime(fetched_at_text, "%Y-%m-%d %H:%M:%S")
@@ -85,14 +85,19 @@ def _write_cache(league: str, season: str, payload: dict[str, Any]) -> None:
 
 
 def _fetch_league_html(league: str, season: str) -> str:
-    """通过 playwright-cli 渲染抓 understat 联赛页面。
-
-    understat 在 2025 改版后必须走 playwright，否则 #league-chemp 表格
-    没有 JS 渲染、抓不到任何数据。我们仍然保留 requests 作为快速探测，
-    但只用于检测站点本身是否还活着——遇到非 200 / 404 等再抛错。
-    """
+    """Read available static data or maintenance notices before rendering JS."""
 
     url = f"https://understat.com/league/{league}/{season}"
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(url, timeout=20)
+            response.raise_for_status()
+        html = response.text
+        if "we will come back soon" in html.lower() or _parse_understat_table(html):
+            return html
+    except requests.RequestException:
+        pass
     last_error: Exception | None = None
     # playwright 单次开销大约 5-10s，做最多 2 次尝试避免偶发卡住。
     for attempt in range(2):
@@ -230,6 +235,78 @@ def _parse_understat_table(html: str) -> dict[str, dict[str, Any]]:
     return teams
 
 
+def _parse_footballcharts_table(
+    html: str, league: str, season: str, source_url: str,
+) -> dict[str, Any]:
+    soup = BeautifulSoup(html, "html.parser")
+    heading = soup.find("h1")
+    title = heading.get_text(" ", strip=True) if heading else ""
+    league_title = {
+        "EPL": "Premier League", "La_liga": "LaLiga", "Serie_A": "Serie A",
+        "Bundesliga": "Bundesliga", "Ligue_1": "Ligue 1", "RFPL": "Premier League",
+    }[league]
+    canonical = soup.find("link", rel="canonical")
+    if not title.casefold().startswith(f"{league_title} xG table ".casefold()) or (
+        canonical is not None and str(canonical.get("href", "")).rstrip("/") != source_url.rstrip("/")
+    ):
+        raise ValueError("Football Charts 联赛页面不匹配")
+    season_match = re.search(r"\b(\d{4})/(\d{2}|\d{4})\b", title)
+    if not season_match or season_match.group(1) != season or int(season_match.group(2)) not in {
+        int(season) + 1, (int(season) + 1) % 100,
+    }:
+        raise ValueError("Football Charts 赛季不匹配")
+    as_of = re.search(r"latest match\s+(\d{1,2} [A-Za-z]+ \d{4})", soup.get_text(" ", strip=True), re.I)
+    if not as_of:
+        raise ValueError("Football Charts 缺少数据截止日期")
+    as_of_date = datetime.strptime(as_of.group(1), "%d %B %Y").date()
+    if not datetime(int(season), 7, 1).date() <= as_of_date < datetime(int(season) + 1, 7, 1).date():
+        raise ValueError("Football Charts 数据日期不属于请求赛季")
+    if as_of_date > datetime.now().date():
+        raise ValueError("Football Charts 数据截止日期在未来")
+    data_as_of = as_of_date.isoformat()
+    fields = {"matches": "MP", "goals_for": "G", "goals_against": "GA", "points": "Pts", "xg_total": "xG", "xga_total": "xGA", "xpts_total": "xPts"}
+    teams: dict[str, Any] = {}
+    for table in soup.find_all("table"):
+        headers = [cell.get_text(" ", strip=True) for cell in table.select("thead th")]
+        if not {"Team", *fields.values()}.issubset(headers):
+            continue
+        for row in table.select("tbody tr"):
+            cells = [cell.get_text(" ", strip=True) for cell in row.find_all("td", recursive=False)]
+            if len(cells) != len(headers):
+                raise ValueError("Football Charts 统计表列数不匹配")
+            title = cells[headers.index("Team")]
+            metrics = {field: float(cells[headers.index(column)]) for field, column in fields.items()}
+            if not title or any(not math.isfinite(value) or value < 0 for value in metrics.values()):
+                raise ValueError("Football Charts 数据缺失或不是有限非负数")
+            if metrics["matches"] <= 0 or any(not metrics[field].is_integer() for field in ("matches", "goals_for", "goals_against", "points")):
+                raise ValueError("Football Charts 场次或实际统计不合法")
+            metrics.update({"title": title, "team_id": title})
+            for field in ("matches", "goals_for", "goals_against", "points"):
+                metrics[field] = int(metrics[field])
+            for field in ("xg", "xga", "xpts"):
+                metrics[f"{field}_per_game"] = round(metrics[f"{field}_total"] / metrics["matches"], 4)
+            if title.lower() in teams:
+                raise ValueError("Football Charts 球队行重复")
+            teams[title.lower()] = metrics
+        break
+    if not teams:
+        raise ValueError("Football Charts 缺少有效球队 xG/xGA 表")
+    return {"league": league, "league_label": UNDERSTAT_LEAGUES[league]["label"], "season": season, "provider": "Football Charts", "source_url": source_url, "data_as_of": data_as_of, "teams": teams}
+
+
+def _fetch_footballcharts_league(league: str, season: str) -> dict[str, Any]:
+    if not re.fullmatch(r"\d{4}", season):
+        raise ValueError("Football Charts 赛季格式不合法")
+    url = f"https://www.football-charts.com/leagues/{FOOTBALLCHARTS_LEAGUES[league]}/xg-table"
+    if season != _current_season():
+        url += f"/{season}-{int(season) + 1}"
+    with requests.Session() as session:
+        session.trust_env = False
+        response = session.get(url, timeout=20)
+        response.raise_for_status()
+    return _parse_footballcharts_table(response.text, league, season, url)
+
+
 def load_league_xg(league: str, season: str | None = None, *, force_refresh: bool = False) -> dict[str, Any]:
     """返回单个联赛的 team xG 字典：{team_title_lower: metrics}。
 
@@ -240,31 +317,34 @@ def load_league_xg(league: str, season: str | None = None, *, force_refresh: boo
     if league not in UNDERSTAT_LEAGUES:
         raise RuntimeError(f"不支持的 understat 联赛: {league}")
 
+    failure_key = (league, season)
     if not force_refresh:
         cached = _read_cache(league, season)
-        if cached is not None:
+        if cached is not None and cached.get("teams"):
+            _LEAGUE_FAILURES.pop(failure_key, None)
             return cached
+        failure = _LEAGUE_FAILURES.get(failure_key)
+        if failure is not None and time.monotonic() - failure[0] < FAILURE_COOLDOWN_SECONDS:
+            raise RuntimeError(f"xG 来源失败冷却中：{failure[1]}")
 
-    html = _fetch_league_html(league, season)
-    teams = _parse_understat_table(html)
-    if not teams:
-        # 把抓到的 HTML 写到 cache 目录便于调试
-        debug_path = CACHE_DIR / f"{league}_{season}.empty.html"
+    try:
+        html = _fetch_league_html(league, season)
+        teams = _parse_understat_table(html)
+        if not teams:
+            reason = "Understat 当前停站：We will come back soon" if "we will come back soon" in html.lower() else "Understat 未取得有效球队 xG/xGA 表"
+            raise RuntimeError(reason)
+        payload = {"league": league, "league_label": UNDERSTAT_LEAGUES[league]["label"], "season": season, "provider": "Understat", "source_url": f"https://understat.com/league/{league}/{season}", "teams": teams}
+    except Exception as exc:  # noqa: BLE001
         try:
-            debug_path.write_text(html, encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
-        raise RuntimeError(
-            f"understat 解析空：{league} 赛季 {season} 表格未渲染或结构改变。"
-            f"原始 HTML 已写到 {debug_path}"
-        )
-
-    payload = {
-        "league": league,
-        "league_label": UNDERSTAT_LEAGUES[league]["label"],
-        "season": season,
-        "teams": teams,
-    }
+            payload = _fetch_footballcharts_league(league, season)
+            if not payload.get("teams"):
+                raise RuntimeError("Football Charts 未返回有效球队数据")
+            payload["fallback_reason"] = str(exc)[:400]
+        except Exception as fallback_exc:  # noqa: BLE001
+            message = f"Understat: {exc}；Football Charts: {fallback_exc}"
+            _LEAGUE_FAILURES[failure_key] = (time.monotonic(), message)
+            raise RuntimeError(message) from fallback_exc
+    _LEAGUE_FAILURES.pop(failure_key, None)
     _write_cache(league, season, payload)
     return payload
 

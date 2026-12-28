@@ -38,14 +38,32 @@ class OverUnderCollectionTests(unittest.TestCase):
         )
 
     def test_reads_current_and_opening_from_same_company_without_averaging(self) -> None:
-        html = '<table id="datatb">' + market_row("3", "3.5", "-3.5") + market_row() + "</table>"
+        bet365 = market_row("3", "3.5", "-3.5").replace("0.83↑", "0.88↑").replace("0.91", "0.93")
+        for rows in (bet365 + market_row(), market_row() + bet365):
+            with self.subTest(bet365_first=rows.startswith(bet365)):
+                quote = cs.parse_over_under_summary(self.summary('<table id="datatb">' + rows + "</table>"))
+                self.assertEqual(quote["bookmaker"], "Bet365")
+                self.assertEqual(quote["bookmaker_id"], "3")
+                self.assertEqual(quote["current_line"], 3.5)
+                self.assertEqual(quote["initial_line"], 2.5)
+                self.assertEqual((quote["current_over_odds"], quote["current_under_odds"]), (0.88, 1.05))
+                self.assertEqual((quote["initial_over_odds"], quote["initial_under_odds"]), (0.93, 0.95))
+                self.assertEqual(quote["captured_at"], CAPTURE)
+
+    def test_missing_or_invalid_bet365_falls_back_to_ladbrokes(self) -> None:
+        bet365 = market_row("3", "3.5", "-3.5")
+        for preferred in ("", bet365.replace("0.83↑", "--"), bet365.replace("0.91", "0")):
+            with self.subTest(preferred=preferred):
+                html = '<table id="datatb">' + market_row("5", "3", "-3") + preferred + market_row() + "</table>"
+                quote = cs.parse_over_under_summary(self.summary(html))
+                self.assertEqual(quote["bookmaker"], "立博")
+                self.assertEqual(quote["current_line"], 2.75)
+
+    def test_other_bookmakers_keep_existing_fallback_order(self) -> None:
+        html = '<table id="datatb">' + market_row("4", "3.5", "-3.5") + market_row("5", "3", "-3") + "</table>"
         quote = cs.parse_over_under_summary(self.summary(html))
-        self.assertEqual(quote["bookmaker"], "立博")
-        self.assertEqual(quote["current_line"], 2.75)
-        self.assertEqual(quote["initial_line"], 2.5)
-        self.assertEqual((quote["current_over_odds"], quote["current_under_odds"]), (0.83, 1.05))
-        self.assertEqual((quote["initial_over_odds"], quote["initial_under_odds"]), (0.91, 0.95))
-        self.assertEqual(quote["captured_at"], CAPTURE)
+        self.assertEqual(quote["bookmaker"], "澳门")
+        self.assertEqual(quote["current_line"], 3.0)
 
     def test_rejects_incomplete_invalid_and_mismatched_quotes(self) -> None:
         invalid_html = (
@@ -117,7 +135,7 @@ class OverUnderCollectionTests(unittest.TestCase):
                 stack.enter_context(patch.object(cs, name))
             stack.enter_context(patch.object(cs, "serialize_match", return_value=match))
             clock = stack.enter_context(patch.object(cs, "datetime", wraps=datetime))
-            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
+            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
             kwargs = {"side_effect": fetch_result} if isinstance(fetch_result, Exception) else {"return_value": fetch_result}
             fetch = stack.enter_context(patch.object(cs, "fetch_html", **kwargs))
             save = stack.enter_context(patch.object(cs, "save_analysis"))

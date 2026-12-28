@@ -42,6 +42,7 @@ from source_500_client import (
     fetch_html_batch,
     fetch_issue_matches,
     fetch_live_selectable_matches,
+    resolve_scraper_backend,
 )
 from source_lineup_client import build_failure_notes, supplement_injury_or_lineup_notes
 from source_supplement_client import supplement_match_data
@@ -2412,7 +2413,11 @@ def build_over_under_summary(
     allow_historical: bool = False,
 ) -> str:
     quotes = extract_company_over_under_quotes(html)
-    quotes.sort(key=lambda quote: (quote["bookmaker"] != "立博", EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"])))
+    quotes.sort(key=lambda quote: (
+        quote["bookmaker"] != "Bet365",
+        quote["bookmaker"] != "立博",
+        EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"]),
+    ))
     for quote in quotes:
         summary = json.dumps({
             **quote, "source": "500", "source_url": source_url,
@@ -2627,10 +2632,27 @@ def _supplement_missing_dimensions(
         analysis["remarks"] = "\n".join(unique_non_empty(existing_remarks))
 
 
+def _fetch_collection_html(url: str, backend: str, page_cache: dict | None) -> str:
+    if page_cache is None:
+        return fetch_html(url, backend=backend)
+    key = (url, backend)
+    if key not in page_cache:
+        try:
+            html = fetch_html(url, backend=backend)
+            page_cache[key] = (html, datetime.now().isoformat(sep=" ", timespec="seconds"))
+        except Exception as exc:  # noqa: BLE001
+            page_cache[key] = exc
+    value = page_cache[key]
+    if isinstance(value, Exception):
+        raise RuntimeError(str(value)) from value
+    return value[0] if isinstance(value, tuple) else value
+
+
 def _repair_market_dimension_fields(
     match: Mapping[str, Any],
     analysis: dict[str, Any],
     missing_fields: list[str],
+    *, page_cache: dict | None = None,
 ) -> bool:
     """用赛前快照或亚盘页面修复摘要缺口；赛后只恢复摘要，不制造可执行快照。"""
     field = ASIAN_HANDICAP_REQUIRED_FIELD
@@ -2689,9 +2711,11 @@ def _repair_market_dimension_fields(
                 attempts.append("playwright-cli=配置跳过")
                 continue
             try:
-                html = fetch_html(url, backend=backend)
-                captured_at = datetime.now().isoformat(sep=" ", timespec="seconds")
-                is_prematch = bool(kickoff_at) and _is_pre_match_capture(captured_at, kickoff_at)
+                html = _fetch_collection_html(url, backend, page_cache)
+                observed_at = datetime.now().isoformat(sep=" ", timespec="seconds")
+                cached = page_cache.get((url, backend)) if page_cache is not None else None
+                captured_at = cached[1] if isinstance(cached, tuple) else observed_at if page_cache is None else ""
+                is_prematch = bool(kickoff_at) and _is_pre_match_capture(captured_at, kickoff_at) and _is_pre_match_capture(observed_at, kickoff_at)
                 summary = build_asian_handicap_summary(html)
                 quotes = extract_company_handicap_quotes(html)
                 if not has_parseable_asian_handicap_summary(summary) and is_prematch:
@@ -2793,6 +2817,7 @@ def _repair_prematch_500_dimension_fields(
     match: Mapping[str, Any],
     analysis: dict[str, Any],
     missing_fields: list[str],
+    *, page_cache: dict | None = None,
 ) -> bool:
     """从 500 浏览器数据页补采四项缺口，只接受开球前完成的抓取。"""
     fields = [field for field in dict.fromkeys(missing_fields) if field in {
@@ -2824,9 +2849,11 @@ def _repair_prematch_500_dimension_fields(
         if not url:
             url = f"https://odds.500.com/fenxi/shuju-{_field_value(match, 'match_id')}.shtml"
         try:
-            html = fetch_html(url, backend="playwright-cli")
-            captured_at = datetime.now().isoformat(sep=" ", timespec="seconds")
-            if not _is_pre_match_capture(captured_at, kickoff_at):
+            html = _fetch_collection_html(url, "playwright-cli", page_cache)
+            observed_at = datetime.now().isoformat(sep=" ", timespec="seconds")
+            cached = page_cache.get((url, "playwright-cli")) if page_cache is not None else None
+            captured_at = cached[1] if isinstance(cached, tuple) else observed_at if page_cache is None else ""
+            if not _is_pre_match_capture(captured_at, kickoff_at) or not _is_pre_match_capture(observed_at, kickoff_at):
                 raise ValueError("抓取完成时已开球，不使用本次结果")
             recent_home, recent_away = extract_recent_forms(html)
             values = {
@@ -2867,7 +2894,12 @@ def _repair_prematch_500_dimension_fields(
 
 
 @serialized_match_operation
-def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = False) -> dict:
+def collect_match(
+    match_id: str, progress_callback=None, *, fast_mode: bool = False,
+    defer_feature_snapshot: bool = False, page_cache: dict | None = None,
+) -> dict:
+    page_cache = page_cache if page_cache is not None else {}
+    attempted_fields: set[str] = set()
     match = get_match(match_id)
     if match is None:
         raise RuntimeError(f"未找到 match_id={match_id} 的对赛。")
@@ -2911,6 +2943,15 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     ouzhi_html = base_pages["ouzhi"]
     touzhu_html = base_pages["touzhu"]
     yazhi_html = base_pages["yazhi"]
+    base_captured_at = datetime.now().isoformat(sep=" ", timespec="seconds")
+    backend = resolve_scraper_backend()
+    page_cache.update({
+        (url, backend): (base_pages[key], base_captured_at)
+        for key, url in {
+            "shuju": match["shuju_url"], "ouzhi": ouzhi_url,
+            "touzhu": match["touzhu_url"], "yazhi": yazhi_url,
+        }.items()
+    })
 
     source_id = re.search(r"(?:shuju|yazhi)-(\d+)\.shtml", str(match["shuju_url"] or yazhi_url))
     over_under_url = f"https://odds.500.com/fenxi/daxiao-{source_id.group(1)}.shtml" if source_id else ""
@@ -3026,7 +3067,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     handicap_quotes = extract_company_handicap_quotes(yazhi_html)
     asian_handicap_summary = build_asian_handicap_summary_from_quotes(
         handicap_quotes,
-        captured_at=collected_at,
+        captured_at=base_captured_at,
         kickoff_at=kickoff_at,
     )
     if not asian_handicap_summary:
@@ -3100,13 +3141,13 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
             float(quote[key] or 0.0) > 1.0
             for key in ("initial_home_odds", "initial_draw_odds", "initial_away_odds")
         )
-        time_valid = _is_pre_match_capture(analysis["collected_at"], kickoff_at)
+        time_valid = _is_pre_match_capture(base_captured_at, kickoff_at) and _is_pre_match_capture(analysis["collected_at"], kickoff_at)
         snapshots.append(
             {
                 "match_id": match_id,
                 "market_type": "wdl",
                 "bookmaker": bookmaker,
-                "captured_at": analysis["collected_at"],
+                "captured_at": base_captured_at,
                 "kickoff_at": kickoff_at,
                 "home_odds": quote["home_odds"],
                 "draw_odds": quote["draw_odds"],
@@ -3123,7 +3164,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
                 "match_id": match_id,
                 "market_type": "wdl_opening",
                 "bookmaker": bookmaker,
-                "captured_at": analysis["collected_at"],
+                "captured_at": base_captured_at,
                 "kickoff_at": kickoff_at,
                 "home_odds": quote["initial_home_odds"],
                 "draw_odds": quote["initial_draw_odds"],
@@ -3146,13 +3187,13 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
             float(quote["initial_home_odds"] or 0.0) > 0
             and float(quote["initial_away_odds"] or 0.0) > 0
         )
-        time_valid = _is_pre_match_capture(analysis["collected_at"], kickoff_at)
+        time_valid = _is_pre_match_capture(base_captured_at, kickoff_at) and _is_pre_match_capture(analysis["collected_at"], kickoff_at)
         snapshots.append(
             {
                 "match_id": match_id,
                 "market_type": "handicap",
                 "bookmaker": bookmaker,
-                "captured_at": analysis["collected_at"],
+                "captured_at": base_captured_at,
                 "kickoff_at": kickoff_at,
                 "home_odds": 0.0,
                 "draw_odds": 0.0,
@@ -3169,7 +3210,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
                 "match_id": match_id,
                 "market_type": "handicap_opening",
                 "bookmaker": bookmaker,
-                "captured_at": analysis["collected_at"],
+                "captured_at": base_captured_at,
                 "kickoff_at": kickoff_at,
                 "home_odds": 0.0,
                 "draw_odds": 0.0,
@@ -3188,7 +3229,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
         message=(
             f"正在按 500 主源执行快速采集完整性检查：{match_label}"
             if fast_mode
-            else f"正在按主源 -> playwright-cli -> anysearch 统一补齐采集维度：{match_label}"
+            else f"正在按有效来源补齐缺失采集维度：{match_label}"
         ),
     )
     required_strategy_fields = [
@@ -3201,6 +3242,7 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
         analysis,
         required_fields=required_strategy_fields,
         allow_fallback=not fast_mode,
+        attempted_fields=attempted_fields,
     )
     analysis["betting_heat_summary"] = analysis.get("betting_ratio_summary", "") or ""
     _emit_progress(
@@ -3216,9 +3258,11 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     if not fast_mode and summary_review.get("status") == "completed":
         dimension_repaired = _repair_prematch_500_dimension_fields(
             match, analysis, missing_dimension_fields(initial_missing),
+            page_cache=page_cache,
         )
         repaired = _repair_market_dimension_fields(
             match, analysis, missing_dimension_fields(initial_missing),
+            page_cache=page_cache,
         )
         if repaired or dimension_repaired:
             summary_review = review_collected_match_data(match, analysis)
@@ -3272,12 +3316,12 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
         )
         for field in missing_dimension_fields(missing_required_dimensions):
             analysis[field] = ""
-        _supplement_missing_dimensions(match, analysis, missing_required_dimensions)
         apply_unified_collection_strategy(
             serialize_match(match),
             analysis,
             required_fields=required_strategy_fields,
             missing_fields=missing_dimension_fields(missing_required_dimensions),
+            attempted_fields=attempted_fields,
         )
         _emit_progress(
             progress_callback,
@@ -3375,26 +3419,9 @@ def collect_match(match_id: str, progress_callback=None, *, fast_mode: bool = Fa
     analysis["collection_quality_summary"] = "\n".join(unique_non_empty(
         split_lines(str(analysis.get("collection_quality_summary", "") or "")) + [over_under_quality],
     ))
-    snapshot = None
-    try:
-        snapshot = build_feature_snapshot(
-            {
-                **serialize_match(match),
-                **analysis,
-            },
-            shuju_html=shuju_html,
-            lineup_data=lineup_structured or None,
-        )
-    except Exception as exc:  # noqa: BLE001
-        analysis["remarks"] = "\n".join(
-            unique_non_empty(
-                split_lines(analysis["remarks"])
-                + [f"特征快照构建失败：{exc}"]
-            )
-        )
     save_analysis(analysis)
-    if snapshot is not None:
-        save_feature_snapshot(snapshot)
+    if not defer_feature_snapshot:
+        _save_collection_feature_snapshot(match, analysis, page_cache, lineup_structured or None)
     _emit_progress(
         progress_callback,
         current_step="当前对赛完成" if status_level == "success" else "当前对赛异常",
@@ -3494,12 +3521,43 @@ def collect_match_with_auto_retry(
     return final_result
 
 
+def _save_collection_feature_snapshot(match, analysis, page_cache, lineup_data=None) -> None:
+    url = str(_field_value(match, "shuju_url", "") or "")
+    shuju_html = next((
+        cached[0] if isinstance(cached, tuple) else cached
+        for backend in ("playwright-cli", "requests")
+        for cached in [page_cache.get((url, backend))]
+        if isinstance(cached, (str, tuple))
+    ), "")
+    try:
+        snapshot = build_feature_snapshot(
+            {**serialize_match(match), **analysis}, shuju_html=shuju_html, lineup_data=lineup_data,
+        )
+        if snapshot is not None:
+            save_feature_snapshot(snapshot)
+    except Exception as exc:  # noqa: BLE001
+        analysis["remarks"] = "\n".join(unique_non_empty(
+            split_lines(str(_field_value(analysis, "remarks", "") or "")) + [f"特征快照构建失败：{exc}"],
+        ))
+        save_analysis(analysis)
+
+
 @serialized_match_operation
 def _collect_match_fast_then_retry_if_incomplete(
     match_id: str,
     progress_callback=None,
 ) -> dict:
-    result = collect_match(match_id, progress_callback=progress_callback, fast_mode=True)
+    page_cache: dict = {}
+    result = collect_match(
+        match_id, progress_callback=progress_callback, fast_mode=True,
+        defer_feature_snapshot=True, page_cache=page_cache,
+    )
+    match = get_match(match_id)
+
+    def finish(analysis):
+        if match is not None:
+            _save_collection_feature_snapshot(match, analysis, page_cache)
+        return analysis
     batch_missing_fields = [
         field
         for field in BATCH_FAST_MODE_RETRY_FIELDS
@@ -3536,12 +3594,11 @@ def _collect_match_fast_then_retry_if_incomplete(
         and bool(batch_missing_fields)
     )
     if not missing_field_names or (failure_reason and not is_repairable_gap):
-        return result
+        return finish(result)
 
     missing_fields = [FIELD_LABELS.get(field, field) for field in missing_field_names]
 
     missing_text = "、".join(missing_fields)
-    match = get_match(match_id)
     if match is None:
         return result
 
@@ -3576,8 +3633,9 @@ def _collect_match_fast_then_retry_if_incomplete(
 
     _repair_prematch_500_dimension_fields(
         match, analysis, missing_dimension_fields(get_missing_required_dimensions(analysis)),
+        page_cache=page_cache,
     )
-    _repair_market_dimension_fields(match, analysis, missing_field_names)
+    _repair_market_dimension_fields(match, analysis, missing_field_names, page_cache=page_cache)
     _emit_progress(
         progress_callback,
         current_step="摘要复核补采验证",
@@ -3656,18 +3714,7 @@ def _collect_match_fast_then_retry_if_incomplete(
     analysis["match_label"] = result.get("match_label") or f"{match['home_team']} vs {match['away_team']}"
 
     save_analysis(analysis)
-    try:
-        snapshot = build_feature_snapshot({**serialize_match(match), **analysis})
-        save_feature_snapshot(snapshot)
-    except Exception as exc:  # noqa: BLE001
-        analysis["remarks"] = "\n".join(
-            unique_non_empty(
-                split_lines(str(_field_value(analysis, "remarks", "") or ""))
-                + [f"特征快照定向补采后更新失败：{exc}"]
-            )
-        )
-        save_analysis(analysis)
-    return analysis
+    return finish(analysis)
 
 
 def collect_all_matches(

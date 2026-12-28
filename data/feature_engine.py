@@ -8,9 +8,7 @@ from typing import Any, Mapping
 
 
 OUTCOMES = ("home", "draw", "away")
-# Cached lookup of understat league xG payload, keyed by league code +
-# season. We do not refresh per match — populated once per process via
-# build_xg_lookup() / extract_xg_metrics().
+# Successful league xG payloads are reused for at most 12 hours.
 _XG_LEAGUE_CACHE: dict[str, dict[str, Any]] = {}
 
 
@@ -739,6 +737,9 @@ def extract_xg_metrics(
         "coverage": 0,
         "league": "",
         "season": "",
+        "provider": "",
+        "source_url": "",
+        "data_as_of": "",
         "home_xg_per_game": 0.0,
         "away_xg_per_game": 0.0,
         "home_xga_per_game": 0.0,
@@ -752,7 +753,9 @@ def extract_xg_metrics(
         # Local imports to avoid hard dependency at module load time
         # (e.g. unit tests that don't hit the network).
         from source_understat_client import (
+            CACHE_TTL,
             UNDERSTAT_LEAGUES,
+            _current_season,
             load_league_xg,
             lookup_team_in_league,
         )
@@ -772,16 +775,30 @@ def extract_xg_metrics(
     if not home_aliases or not away_aliases:
         return empty
 
+    selected_season = str(season or _current_season())
     for league_code in candidate_codes:
         if league_code not in UNDERSTAT_LEAGUES:
             continue
-        cache_key = f"{league_code}:{season or ''}"
+        cache_key = f"{league_code}:{selected_season}"
+        now = datetime.now()
         payload = _XG_LEAGUE_CACHE.get(cache_key)
-        if payload is None:
+        if payload is not None:
             try:
-                payload = load_league_xg(league_code, season)
+                age = now - datetime.strptime(str(payload.get("fetched_at", "")), "%Y-%m-%d %H:%M:%S")
+                if not timedelta() <= age <= CACHE_TTL:
+                    payload = None
+            except ValueError:
+                payload = None
+        if payload is None or not payload.get("teams"):
+            _XG_LEAGUE_CACHE.pop(cache_key, None)
+            try:
+                payload = load_league_xg(league_code, selected_season)
             except Exception:  # noqa: BLE001
-                payload = {"teams": {}, "league": league_code}
+                continue
+            if not payload.get("teams"):
+                continue
+            payload = dict(payload)
+            payload.setdefault("fetched_at", now.strftime("%Y-%m-%d %H:%M:%S"))
             _XG_LEAGUE_CACHE[cache_key] = payload
         teams = (payload or {}).get("teams") or {}
         if not teams:
@@ -794,6 +811,9 @@ def extract_xg_metrics(
             "coverage": 1,
             "league": league_code,
             "season": str(payload.get("season", "") or ""),
+            "provider": str(payload.get("provider", "") or ""),
+            "source_url": str(payload.get("source_url", "") or ""),
+            "data_as_of": str(payload.get("data_as_of", "") or ""),
             "home_xg_per_game": safe_float(home_metrics.get("xg_per_game")),
             "away_xg_per_game": safe_float(away_metrics.get("xg_per_game")),
             "home_xga_per_game": safe_float(home_metrics.get("xga_per_game")),

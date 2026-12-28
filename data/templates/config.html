@@ -85,11 +85,11 @@
             <div class="config-field config-field-full">
               <label for="COLLECTION_REVIEW_REASONING_EFFORT">思考预算</label>
               <select id="COLLECTION_REVIEW_REASONING_EFFORT" name="COLLECTION_REVIEW_REASONING_EFFORT">
-                {% for value, label in [('low', '低'), ('medium', '中'), ('high', '高')] %}
-                <option value="{{ value }}"{% if config.get('COLLECTION_REVIEW_REASONING_EFFORT', 'high') == value %} selected{% endif %}>{{ label }}</option>
+                {% for value, label in [('low', '低'), ('medium', '中'), ('high', '高'), ('xhigh', '极高')] %}
+                <option value="{{ value }}"{% if config.get('COLLECTION_REVIEW_REASONING_EFFORT', 'xhigh') == value %} selected{% endif %}>{{ label }}</option>
                 {% endfor %}
               </select>
-              <div class="config-help" style="margin-top: 6px;">默认高；复核模型温度固定为 0.5。</div>
+              <div class="config-help" style="margin-top: 6px;">默认极高；复核模型温度固定为 0.5。</div>
             </div>
           </div>
           <div class="config-help">胜平负输出使用 3=主胜、1=平局、0=主负；让球预测同时记录主队或客队方向和当前盘口。结果仅用于命中率统计，不产生下注建议。</div>

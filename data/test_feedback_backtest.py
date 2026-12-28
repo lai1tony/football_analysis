@@ -3526,6 +3526,10 @@ class WebSettlementTests(unittest.TestCase):
             [call.args[0] for call in mock_settle.call_args_list],
             ["20260428", "20260429"],
         )
+        self.assertEqual(
+            [call.kwargs for call in mock_settle.call_args_list],
+            [{"refresh_prediction": True}, {"refresh_prediction": True}],
+        )
 
     def test_index_renders_pending_manual_review_queue(self) -> None:
         client = web_app_module.app.test_client()

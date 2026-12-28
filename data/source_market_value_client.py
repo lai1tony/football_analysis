@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
@@ -21,6 +22,8 @@ ANYSEARCH_COMMAND = [
 ]
 MARKET_VALUE_FAILURE_CACHE_PATH = Path(__file__).resolve().parent / ".market_value_source_failures.json"
 ANYSEARCH_MARKET_VALUE_CACHE_PROVIDER = "anysearch_v2"
+MARKET_VALUE_SUCCESS_CACHE_TTL_SECONDS = 12 * 3600
+_MARKET_VALUE_SUCCESS_CACHE: dict[tuple[str, str], tuple[float, TeamMarketValue]] = {}
 
 TEAM_SEARCH_ALIASES = {
     "墨西哥": ["Mexico"],
@@ -267,7 +270,7 @@ def extract_market_value_eur_m(text: str) -> float:
         return 0.0
 
     total_patterns = [
-        rf"({_CURRENCY_PATTERN})\s*([0-9]+(?:[.,][0-9]+)?)\s*{_UNIT_PATTERN}\s*(?:Total\s*market\s*value|Squad\s+value|Squad\s+worth|Cumulative\s+market\s+value)",
+        rf"({_CURRENCY_PATTERN})\s*([0-9]+(?:[.,][0-9]+)?)\s*{_UNIT_PATTERN}\s*\.?\s*(?:Total\s*market\s*value|Squad\s+value|Squad\s+worth|Cumulative\s+market\s+value)",
         rf"([0-9]+(?:[.,][0-9]+)?)\s*{_UNIT_PATTERN}\s*({_CURRENCY_PATTERN})\s*Valor\s+de\s+mercado\s+total",
         rf"\bTotal\s*(?:market\s*value)?\s*:[^{_CURRENCY_PATTERN}0-9]*({_CURRENCY_PATTERN})\s*([0-9]+(?:[.,][0-9]+)?)\s*{_UNIT_PATTERN}",
         rf"\bTotal\s*(?:market\s*value)?\s*:\s*([0-9]+(?:[.,][0-9]+)?)\s*{_UNIT_PATTERN}\s*({_CURRENCY_PATTERN})",
@@ -291,7 +294,7 @@ def extract_market_value_eur_m(text: str) -> float:
             ),
             "",
         )
-        if amount:
+        if amount and (currency or unit):
             try:
                 return round(_coerce_market_value_to_eur_m(amount, unit or "m", currency), 3)
             except (TypeError, ValueError):
@@ -328,26 +331,6 @@ def extract_market_value_eur_m(text: str) -> float:
     if not values:
         return 0.0
     return round(max(values), 3)
-
-
-def extract_partial_squad_value_eur_m(text: str) -> float:
-    cleaned = normalize_text(text)
-    if not cleaned:
-        return 0.0
-    values: list[float] = []
-    for match in re.finditer(
-        rf"({_CURRENCY_PATTERN})\s*([0-9]+(?:[.,][0-9]+)?)\s*(bn|b|billion|m|mil|million|k|th|thousand)?",
-        cleaned,
-        flags=re.I,
-    ):
-        try:
-            values.append(_coerce_market_value_to_eur_m(match.group(2), match.group(3) or "m", match.group(1)))
-        except (TypeError, ValueError):
-            continue
-    meaningful = [value for value in values if value > 0]
-    if len(meaningful) < 4:
-        return 0.0
-    return round(sum(meaningful), 3)
 
 
 def format_market_value_summary(team_name: str, value_eur_m: float, source_label: str) -> str:
@@ -736,9 +719,6 @@ def fetch_team_market_value_via_anysearch(team_name: str, league: str = "") -> T
         best_url = ""
         best_label = "AnySearch"
         best_priority = -1
-        best_partial_value = 0.0
-        best_partial_url = ""
-        best_partial_priority = -1
         last_error = ""
         for query in queries:
             try:
@@ -777,20 +757,7 @@ def fetch_team_market_value_via_anysearch(team_name: str, league: str = "") -> T
                             )
                             if not confirmed_team_page:
                                 value = 0.0
-                        if value <= 0:
-                            partial_value = extract_partial_squad_value_eur_m(extracted)
-                            if (
-                                partial_value > 0
-                                and _value_context_mentions_team(team_name, extracted)
-                                and (
-                                priority > best_partial_priority
-                                or (priority == best_partial_priority and partial_value > best_partial_value)
-                                )
-                            ):
-                                best_partial_value = partial_value
-                                best_partial_url = url
-                                best_partial_priority = priority
-                        elif not snippet:
+                        if value > 0 and not snippet:
                             snippet = normalize_text(extracted)[:180]
                     except Exception as exc:  # noqa: BLE001
                         if not result.error:
@@ -804,20 +771,6 @@ def fetch_team_market_value_via_anysearch(team_name: str, league: str = "") -> T
                     value = extract_market_value_eur_m(text)
                     if value > 0 and not _value_context_mentions_team(team_name, text):
                         value = 0.0
-                partial_from_snippet = extract_partial_squad_value_eur_m(text)
-                if (
-                    value <= 0
-                    and not url
-                    and partial_from_snippet > 0
-                    and _value_context_mentions_team(team_name, text)
-                    and (
-                    priority > best_partial_priority
-                    or (priority == best_partial_priority and partial_from_snippet > best_partial_value)
-                    )
-                ):
-                    best_partial_value = partial_from_snippet
-                    best_partial_url = url
-                    best_partial_priority = priority
                 if value > 0 and (
                     priority > best_priority
                     or (priority == best_priority and value > best_value)
@@ -827,10 +780,6 @@ def fetch_team_market_value_via_anysearch(team_name: str, league: str = "") -> T
                     best_priority = priority
             if best_value > 0:
                 break
-        if best_value <= 0 and best_partial_value > 0:
-            best_value = best_partial_value
-            best_url = best_partial_url
-            best_label = "AnySearch partial Transfermarkt"
         if best_value <= 0:
             raise RuntimeError(last_error or "AnySearch value not parsed")
         quality_error = _market_value_quality_error(team_name, best_value)
@@ -849,22 +798,34 @@ def fetch_team_market_value_via_anysearch(team_name: str, league: str = "") -> T
         return result
 
 
-def fetch_match_market_values(home_team: str, away_team: str, league: str = "") -> dict[str, Any]:
-    home = fetch_team_market_value_via_playwright(home_team)
-    away = fetch_team_market_value_via_playwright(away_team)
+def _fetch_team_market_value(team_name: str, league: str) -> TeamMarketValue:
+    key = (normalize_text(team_name).casefold(), normalize_text(league).casefold())
+    cached = _MARKET_VALUE_SUCCESS_CACHE.get(key)
+    if cached is not None and time.monotonic() < cached[0]:
+        return replace(cached[1])
+    _MARKET_VALUE_SUCCESS_CACHE.pop(key, None)
 
-    if home.value_eur_m <= 0:
-        fallback = fetch_team_market_value_via_anysearch(home_team, league)
+    result = fetch_team_market_value_via_playwright(team_name)
+    if result.value_eur_m <= 0:
+        fallback = fetch_team_market_value_via_anysearch(team_name, league)
         if fallback.value_eur_m > 0:
-            home = fallback
+            result = fallback
         elif fallback.error:
-            home.error = "; ".join([item for item in (home.error, fallback.error) if item])
-    if away.value_eur_m <= 0:
-        fallback = fetch_team_market_value_via_anysearch(away_team, league)
-        if fallback.value_eur_m > 0:
-            away = fallback
-        elif fallback.error:
-            away.error = "; ".join([item for item in (away.error, fallback.error) if item])
+            result.error = "; ".join([item for item in (result.error, fallback.error) if item])
+    if (
+        math.isfinite(result.value_eur_m) and result.value_eur_m > 0
+        and result.source_url and result.source_label and not result.error
+        and "partial" not in f"{result.source_label} {result.summary}".lower()
+    ):
+        _MARKET_VALUE_SUCCESS_CACHE[key] = (
+            time.monotonic() + MARKET_VALUE_SUCCESS_CACHE_TTL_SECONDS, replace(result),
+        )
+    return replace(result)
+
+
+def fetch_match_market_values(home_team: str, away_team: str, league: str = "") -> dict[str, Any]:
+    home = _fetch_team_market_value(home_team, league)
+    away = _fetch_team_market_value(away_team, league)
 
     sources = []
     for item in (home, away):

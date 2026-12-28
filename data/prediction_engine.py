@@ -6,7 +6,10 @@ import math
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
+from threading import BoundedSemaphore, Lock
 from typing import Any, Mapping
 
 import collection_service
@@ -27,6 +30,7 @@ from asian_handicap_math import (
     settlement_state as handicap_settlement_state,
 )
 from collection_repository import (
+    HISTORICAL_SETTLEMENT_ACTIVE,
     clear_prediction_runs,
     expire_pending_manual_reviews,
     get_best_executable_handicap_odds,
@@ -1416,9 +1420,11 @@ def _request_review_response(
         "max_retries": 2,
         "retry_backoff_seconds": 2.0,
         "min_interval_seconds": 2.0,
-        "serialize_requests": True,
+        "serialize_requests": not HISTORICAL_SETTLEMENT_ACTIVE.get(),
         "require_non_empty_content": True,
     }
+    if HISTORICAL_SETTLEMENT_ACTIVE.get():
+        request_kwargs["pace_requests"] = True
     try:
         return request_openai_compatible_chat(
             base_url,
@@ -5883,7 +5889,8 @@ def predict_match(
     apply_issue_strategy: bool = True,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    init_db()
+    if not HISTORICAL_SETTLEMENT_ACTIVE.get():
+        init_db()
     clear_prediction_runs(match_id)
     expire_pending_manual_reviews(match_id=match_id)
     row = get_match_analysis(match_id)
@@ -6846,7 +6853,8 @@ def record_feedback(
     result_source_url: str = "",
     settled_at: str | None = None,
 ) -> dict[str, Any]:
-    init_db()
+    if not HISTORICAL_SETTLEMENT_ACTIVE.get():
+        init_db()
     run = get_prediction_run(prediction_run_id)
     if run is None:
         raise RuntimeError(f"未找到 prediction_run_id={prediction_run_id} 的预测记录")
@@ -6942,7 +6950,7 @@ def record_feedback(
         "actual_score": str(actual_score or "").strip(),
         "roi_delta": resolved_roi_delta,
         "roi_source": roi_source,
-        "summary": get_feedback_summary(),
+        "summary": {} if HISTORICAL_SETTLEMENT_ACTIVE.get() else get_feedback_summary(),
         "task_message": status_message,
         "status_message": status_message,
         "status_level": "success",
@@ -6963,7 +6971,8 @@ def _fallback_result_from_match_row(match_row: Mapping[str, Any]) -> dict[str, A
     if not shuju_url:
         return None
     try:
-        result = fetch_result_from_match_url(shuju_url)
+        with _HISTORICAL_RESULT_LOCK if HISTORICAL_SETTLEMENT_ACTIVE.get() else nullcontext():
+            result = fetch_result_from_match_url(shuju_url)
     except Exception:  # noqa: BLE001
         return None
     if not result:
@@ -6985,6 +6994,7 @@ def _settle_match_row(
     progress_callback=None,
     total_items: int = 1,
     current_item_index: int = 1,
+    refresh_prediction: bool = False,
 ) -> dict[str, Any]:
     match_id = str(_row_field(match_row, "match_id", "") or "")
     match_label = f"{_row_field(match_row, 'home_team', '')} vs {_row_field(match_row, 'away_team', '')}"
@@ -7091,7 +7101,22 @@ def _settle_match_row(
         )
         result_synced_count = 1
 
-    canonical_run, canonical_reason = _resolve_canonical_prediction_run(match_row)
+    if refresh_prediction:
+        try:
+            prediction = predict_match(
+                match_id,
+                ensure_collected=False,
+                progress_callback=progress_callback,
+                apply_issue_strategy=False,
+            )
+            new_run_id = int(prediction.get("run_id") or 0)
+            canonical_run = get_prediction_run(new_run_id) if new_run_id else None
+            canonical_reason = "最新预测未生成可结算记录"
+        except Exception as exc:
+            canonical_run = None
+            canonical_reason = f"最新预测失败：{exc}"
+    else:
+        canonical_run, canonical_reason = _resolve_canonical_prediction_run(match_row)
     if canonical_run is None:
         skip_entry = _build_skip_entry(match_row, issue_text, canonical_reason)
         _emit_progress(
@@ -7149,6 +7174,24 @@ def _settle_match_row(
         "skipped_count": 0,
         "skipped_matches": [],
     }
+
+
+_HISTORICAL_SETTLEMENT_WORKERS = 3
+_HISTORICAL_SETTLEMENT_SLOTS = BoundedSemaphore(_HISTORICAL_SETTLEMENT_WORKERS)
+_HISTORICAL_RESULT_LOCK = Lock()
+
+
+@serialized_match_operation
+def _settle_historical_match(match_id, match_row, *, issue_text, result_map):
+    with _HISTORICAL_SETTLEMENT_SLOTS:
+        token = HISTORICAL_SETTLEMENT_ACTIVE.set(True)
+        try:
+            return _settle_match_row(
+                match_row, issue_text=issue_text, result_map=result_map,
+                refresh_prediction=True,
+            )
+        finally:
+            HISTORICAL_SETTLEMENT_ACTIVE.reset(token)
 
 
 def settle_match_result(
@@ -7263,8 +7306,17 @@ def settle_issue_results(
     issue: str | None = None,
     progress_callback=None,
     match_ids: list[str] | None = None,
+    *,
+    refresh_prediction: bool = False,
 ) -> dict[str, Any]:
-    init_db()
+    if refresh_prediction:
+        token = HISTORICAL_SETTLEMENT_ACTIVE.set(True)
+        try:
+            init_db()
+        finally:
+            HISTORICAL_SETTLEMENT_ACTIVE.reset(token)
+    else:
+        init_db()
     issue_text = str(issue or "").strip() or get_latest_issue()
     rows = list_matches_pending_settlement(issue_text or None)
     selected_match_ids = {str(match_id).strip() for match_id in (match_ids or []) if str(match_id).strip()}
@@ -7314,18 +7366,38 @@ def settle_issue_results(
         message=f"准备同步并结算期号 {issue_text} 的 {total_matches} 场比赛。",
     )
 
-    for index, row in enumerate(scoped_rows, start=1):
-        outcome = _settle_match_row(
+    def _settle_item(item):
+        index, row = item
+        if refresh_prediction:
+            return _settle_historical_match(
+                str(row["match_id"]), row, issue_text=issue_text, result_map=result_map,
+            )
+        return _settle_match_row(
             row,
             issue_text=issue_text,
             result_map=result_map,
             progress_callback=progress_callback,
             total_items=total_matches,
             current_item_index=index,
+            refresh_prediction=refresh_prediction,
         )
-        result_synced_count += int(outcome["result_synced_count"])
-        settled_count += int(outcome["settled_count"])
-        skipped_matches.extend(outcome["skipped_matches"])
+    executor_context = (
+        ThreadPoolExecutor(max_workers=min(_HISTORICAL_SETTLEMENT_WORKERS, total_matches))
+        if refresh_prediction else nullcontext()
+    )
+    with executor_context as executor:
+        items = enumerate(scoped_rows, start=1)
+        outcomes = executor.map(_settle_item, items) if executor else map(_settle_item, items)
+        for index, outcome in enumerate(outcomes, start=1):
+            result_synced_count += int(outcome["result_synced_count"])
+            settled_count += int(outcome["settled_count"])
+            skipped_matches.extend(outcome["skipped_matches"])
+            if refresh_prediction:
+                _emit_progress(
+                    progress_callback, total_items=total_matches, completed_items=index,
+                    current_item_index=index, current_step="历史场次预测与结算完成",
+                    message=f"已处理第 {index}/{total_matches} 场历史对赛。",
+                )
 
     skipped_count = len(skipped_matches)
     try:

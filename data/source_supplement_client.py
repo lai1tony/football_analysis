@@ -27,7 +27,10 @@ from urllib.parse import quote_plus
 from bs4 import BeautifulSoup
 
 from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings
+from source_lineup_client import _fallback_injury_or_lineup_notes, infer_match_date
 from source_market_value_client import fetch_match_market_values
+from source_understat_client import load_league_xg, lookup_team_in_league
+from team_name_aliases import league_codes_for_500_label, resolve_team_aliases
 
 # ─── 工具函数 ───────────────────────────────────────────────────────────────
 
@@ -51,30 +54,6 @@ def unique_non_empty(values: list[str]) -> list[str]:
         seen.add(t)
         results.append(t)
     return results
-
-
-def to_float(text: str) -> float:
-    if not text:
-        return 0.0
-    m = re.match(r"\s*(-?\d+(?:\.\d+)?)", text)
-    if not m:
-        return 0.0
-    try:
-        return float(m.group(1))
-    except ValueError:
-        return 0.0
-
-
-def to_int(text: str) -> int:
-    if not text:
-        return 0
-    m = re.match(r"\s*(-?\d+)", text)
-    if not m:
-        return 0
-    try:
-        return int(m.group(1))
-    except ValueError:
-        return 0
 
 
 def current_season() -> str:
@@ -411,18 +390,11 @@ def _extract_fs_recent_form(browser: PlaywrightCliBrowser, team_name: str) -> st
     try:
         body = browser.body_text()[:10000]
         team_key = ascii_fold(team_name)
-        # 找包含队名关键词的近期战绩段落
-        patterns = [
-            rf"{re.escape(team_key)}[^\n]*(?:近|recent|last)[^\n]*\n((?:[^\n]+胜[^\n]+负[^\n]*\n){{1,5}})",
-            rf"(?:近|recent|last)\s*\d+\s*(?:场|matches|games)[^\n]*{re.escape(team_key)}[^\n]*\n((?:[^\n]+\n){{1,5}})",
-        ]
-        for pat in patterns:
-            m = re.search(pat, body, re.I)
-            if m:
-                text = normalize_text(m.group(1))
-                if text:
-                    return text
-        return ""
+        match = re.search(
+            rf"{re.escape(team_key)}[^\n]*(?:近|recent|last)[^\n]*\n((?:[^\n]*\d+\s*胜[^\n]*\d+\s*负[^\n]*\n){{1,5}})",
+            body, re.I,
+        )
+        return normalize_text(match.group(1)) if match else ""
     except Exception:
         return ""
 
@@ -431,6 +403,7 @@ def supplement_from_flashscore(
     home_team: str,
     away_team: str,
     match_time: str = "",
+    missing_fields: set[str] | list[str] | None = None,
 ) -> dict[str, Any]:
     """通过 Flashscore 补采维度二数据。
 
@@ -459,9 +432,14 @@ def supplement_from_flashscore(
         "home_missing": [],
         "away_missing": [],
         "source_url": "",
+        "sources": [],
         "success": False,
         "error": "",
     }
+    supported_fields = {"head_to_head_summary", "recent_form_home", "recent_form_away", "injury_or_lineup_notes"}
+    requested_fields = supported_fields if missing_fields is None else supported_fields.intersection(missing_fields)
+    if not requested_fields:
+        return result
 
     try:
         browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
@@ -475,73 +453,77 @@ def supplement_from_flashscore(
         away_en = _resolve_team_en_name(away_team)
         search_home = home_en if home_en != home_team else home_team
         search_away = away_en if away_en != away_team else away_team
+        match_date = infer_match_date(match_time[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", match_time) else match_time)
 
-        # 1. 搜索对赛页（优先英文名，失败时回退到原名）
-        match_url = _search_fs_match(browser, search_home, search_away, match_time)
-        if not match_url and (home_en != home_team or away_en != away_team):
-            # 英文名搜索失败，回退到原名
-            match_url = _search_fs_match(browser, home_team, away_team, match_time)
-        if not match_url:
-            result["error"] = f"Flashscore 未找到对赛页：{home_team} vs {away_team}"
-            return result
-
-        result["source_url"] = match_url
-
-        # 2. 提取交锋记录
-        result["head_to_head_summary"] = _extract_fs_h2h(browser)
-
-        # 3. 提取伤停/阵容
         try:
+            match_url = _search_fs_match(browser, search_home, search_away, match_date)
+            if not match_url and (home_en != home_team or away_en != away_team):
+                match_url = _search_fs_match(browser, home_team, away_team, match_date)
+            if not match_url:
+                raise RuntimeError(f"Flashscore 未找到对赛页：{home_team} vs {away_team}")
+            result["source_url"] = match_url
             browser.goto(match_url)
-            lineup_url = normalize_text(str(browser.eval(FIND_LINEUP_TAB_JS) or ""))
-            if not lineup_url:
-                current = browser.page_url()
-                if re.search(r"/bericht/kader|/summary/lineups", current, re.I):
-                    lineup_url = current
-            if lineup_url:
-                browser.goto(lineup_url)
-                sides = browser.eval(
-                    _section_side_texts_js("startaufstellung|predicted lineup|predicted lineups|lineups|aufstellungen")
-                )
-                missing = browser.eval(
-                    _section_side_texts_js("wird nicht spielen|missing players|injuries|suspensions|will not play")
-                )
-                doubtful = browser.eval(
-                    _section_side_texts_js("fraglich|questionable|doubtful")
-                )
-                if isinstance(sides, str):
-                    sides = json.loads(sides or "[]")
-                if isinstance(missing, str):
-                    missing = json.loads(missing or "[]")
-                if isinstance(doubtful, str):
-                    doubtful = json.loads(doubtful or "[]")
+            for field, team_name in (("recent_form_home", search_home), ("recent_form_away", search_away)):
+                if field in requested_fields:
+                    result[field] = _extract_fs_recent_form(browser, team_name)
+            if "head_to_head_summary" in requested_fields:
+                result["head_to_head_summary"] = _extract_fs_h2h(browser)
+            if "injury_or_lineup_notes" in requested_fields:
+                if "head_to_head_summary" in requested_fields:
+                    browser.goto(match_url)
+                lineup_url = normalize_text(str(browser.eval(FIND_LINEUP_TAB_JS) or ""))
+                if not lineup_url:
+                    current = browser.page_url()
+                    if re.search(r"/bericht/kader|/summary/lineups", current, re.I):
+                        lineup_url = current
+                if lineup_url:
+                    browser.goto(lineup_url)
+                    sides = browser.eval(_section_side_texts_js("startaufstellung|predicted lineup|predicted lineups|lineups|aufstellungen"))
+                    missing = browser.eval(_section_side_texts_js("wird nicht spielen|missing players|injuries|suspensions|will not play"))
+                    doubtful = browser.eval(_section_side_texts_js("fraglich|questionable|doubtful"))
+                    if isinstance(sides, str):
+                        sides = json.loads(sides or "[]")
+                    if isinstance(missing, str):
+                        missing = json.loads(missing or "[]")
+                    if isinstance(doubtful, str):
+                        doubtful = json.loads(doubtful or "[]")
+                    result["home_lineup"] = _parse_lineup_side(sides[0] if len(sides) > 0 else "")
+                    result["away_lineup"] = _parse_lineup_side(sides[1] if len(sides) > 1 else "")
+                    result["home_missing"] = _parse_missing_side(missing[0] if len(missing) > 0 else "", "out")
+                    result["away_missing"] = _parse_missing_side(missing[1] if len(missing) > 1 else "", "out")
+                    result["home_missing"].extend(_parse_missing_side(doubtful[0] if len(doubtful) > 0 else "", "doubtful"))
+                    result["away_missing"].extend(_parse_missing_side(doubtful[1] if len(doubtful) > 1 else "", "doubtful"))
+                    if any(result[field] for field in ("home_lineup", "away_lineup", "home_missing", "away_missing")):
+                        parts = ["预计首发"]
+                        parts.append(f"主队：{' / '.join(result['home_lineup']) if result['home_lineup'] else '未命中'}")
+                        parts.append(f"客队：{' / '.join(result['away_lineup']) if result['away_lineup'] else '未命中'}")
+                        hm = [f"{m['player']}({m['reason'] or '缺阵'})" for m in result["home_missing"][:8]]
+                        am = [f"{m['player']}({m['reason'] or '缺阵'})" for m in result["away_missing"][:8]]
+                        parts.append(f"关键伤停：主队{'；'.join(hm) or '无明确伤停'}；客队{'；'.join(am) or '无明确伤停'}")
+                        parts.append(f"来源：Flashscore {match_url}")
+                        result["injury_or_lineup_notes"] = "\n".join(parts)
+        except Exception as exc:
+            result["error"] = str(exc)
 
-                result["home_lineup"] = _parse_lineup_side(sides[0] if len(sides) > 0 else "")
-                result["away_lineup"] = _parse_lineup_side(sides[1] if len(sides) > 1 else "")
-                result["home_missing"] = _parse_missing_side(missing[0] if len(missing) > 0 else "", "out")
-                result["away_missing"] = _parse_missing_side(missing[1] if len(missing) > 1 else "", "out")
-                result["home_missing"].extend(_parse_missing_side(doubtful[0] if len(doubtful) > 0 else "", "doubtful"))
-                result["away_missing"].extend(_parse_missing_side(doubtful[1] if len(doubtful) > 1 else "", "doubtful"))
-
-                # 生成伤停文本
-                parts = ["预计首发"]
-                parts.append(f"主队：{' / '.join(result['home_lineup']) if result['home_lineup'] else '未命中'}")
-                parts.append(f"客队：{' / '.join(result['away_lineup']) if result['away_lineup'] else '未命中'}")
-                hm = [f"{m['player']}({m['reason'] or '缺阵'})" for m in result["home_missing"][:8]]
-                am = [f"{m['player']}({m['reason'] or '缺阵'})" for m in result["away_missing"][:8]]
-                parts.append(f"关键伤停：主队{'；'.join(hm) or '无明确伤停'}；客队{'；'.join(am) or '无明确伤停'}")
-                parts.append(f"来源：Flashscore {match_url}")
-                result["injury_or_lineup_notes"] = "\n".join(parts)
-        except Exception:
-            pass  # 阵容提取失败不阻断整体流程
-
-        result["success"] = True
-
-    except Exception as exc:
-        result["error"] = str(exc)
+        if result["source_url"] and any(result[field] for field in requested_fields):
+            result["sources"].append(f"Flashscore: {result['source_url']}")
+        if "injury_or_lineup_notes" in requested_fields and not result["injury_or_lineup_notes"]:
+            try:
+                lineup = _fallback_injury_or_lineup_notes(browser, search_home, search_away, match_date, [result["error"]] if result["error"] else [])
+                if lineup.notes and (lineup.lineup_found or lineup.injury_found):
+                    result["injury_or_lineup_notes"] = lineup.notes
+                    for field in ("home_lineup", "away_lineup", "home_missing", "away_missing"):
+                        result[field] = list(lineup.structured_data.get(field, []))
+                    label = "/".join(lineup.source_labels)
+                    result["sources"].extend(f"{label}: {url}" for url in lineup.source_links)
+                elif lineup.remarks:
+                    result["error"] = "; ".join(lineup.remarks)
+            except Exception as exc:
+                result["error"] = f"伤停补采: {exc}"
     finally:
         browser.close()
 
+    result["success"] = any(result[field] for field in requested_fields)
     return result
 
 
@@ -680,86 +662,9 @@ def _infer_league(team_name: str, league_hint: str = "") -> str:
     return ""
 
 
-def _fetch_understat_html(league: str, season: str) -> str:
-    """通过 playwright-cli 渲染抓 understat 联赛页面。"""
-    from playwright_cli_client import fetch_html_via_playwright_cli
-    url = f"https://understat.com/league/{league}/{season}"
-    return fetch_html_via_playwright_cli(url)
-
-
-def _parse_understat_table(html: str) -> dict[str, dict]:
-    """从 #league-chemp 表格提取 team-level xG 数据。"""
-    soup = BeautifulSoup(html, "html.parser")
-    container = soup.find("div", id="league-chemp")
-    if container is None:
-        return {}
-    table = container.find("table")
-    if table is None:
-        return {}
-    tbody = table.find("tbody")
-    if tbody is None:
-        return {}
-
-    teams: dict[str, dict] = {}
-    for tr in tbody.find_all("tr"):
-        cells = tr.find_all("td")
-        if len(cells) < 12:
-            continue
-        anchor = cells[1].find("a")
-        if anchor is None:
-            continue
-        title = normalize_text(anchor.get_text(strip=True))
-        if not title:
-            continue
-
-        matches = to_int(cells[2].get_text(strip=True))
-        if matches <= 0:
-            continue
-        wins = to_int(cells[3].get_text(strip=True))
-        draws = to_int(cells[4].get_text(strip=True))
-        loses = to_int(cells[5].get_text(strip=True))
-        gf = to_int(cells[6].get_text(strip=True))
-        ga = to_int(cells[7].get_text(strip=True))
-        pts = to_int(cells[8].get_text(strip=True))
-        xg = to_float(cells[9].get_text(strip=True))
-        xga = to_float(cells[10].get_text(strip=True))
-        xpts = to_float(cells[11].get_text(strip=True))
-
-        teams[title.lower()] = {
-            "title": title,
-            "matches": matches,
-            "wins": wins,
-            "draws": draws,
-            "loses": loses,
-            "goals_for": gf,
-            "goals_against": ga,
-            "points": pts,
-            "xg_total": round(xg, 2),
-            "xga_total": round(xga, 2),
-            "xpts_total": round(xpts, 2),
-            "xg_per_game": round(xg / matches, 2),
-            "xga_per_game": round(xga / matches, 2),
-            "win_rate": round(wins / matches, 3),
-        }
-    return teams
-
-
 def _lookup_team(teams: dict, team_name: str) -> dict | None:
     """在 understat 表格中按球队名查找。"""
-    key = ascii_fold(team_name)
-    # 精确匹配
-    if key in teams:
-        return teams[key]
-    # 模糊匹配
-    for stored, metrics in teams.items():
-        if stored.startswith(key) or key.startswith(stored):
-            return metrics
-        # 含队名片段
-        parts = key.split()
-        for p in parts:
-            if len(p) > 3 and p in stored:
-                return metrics
-    return None
+    return lookup_team_in_league({"teams": teams}, resolve_team_aliases(team_name))
 
 
 def _format_xg_summary(league_label: str, metrics: dict) -> str:
@@ -813,6 +718,8 @@ def supplement_xg_from_understat(
         "elo_home": "",
         "elo_away": "",
         "source_url": "",
+        "source_label": "",
+        "data_as_of": "",
         "success": False,
         "error": "",
     }
@@ -823,13 +730,10 @@ def supplement_xg_from_understat(
     home_league = _infer_league(home_team, league_hint)
     away_league = _infer_league(away_team, league_hint)
 
-    if not home_league and not away_league:
-        # 尝试用赛事名推断
-        league_key = ascii_fold(league_hint)
-        for pattern, lg in TEAM_LEAGUE_MAP.items():
-            if pattern in league_key:
-                home_league = away_league = lg
-                break
+    league_codes = league_codes_for_500_label(league_hint)
+    if league_codes:
+        home_league = home_league or league_codes[0]
+        away_league = away_league or league_codes[0]
 
     if not home_league:
         result["error"] = f"无法推断球队所属联赛：{home_team} / {away_team}"
@@ -837,17 +741,16 @@ def supplement_xg_from_understat(
 
     try:
         # 抓主队联赛
-        home_html = _fetch_understat_html(home_league, season)
-        home_teams = _parse_understat_table(home_html)
+        home_payload = load_league_xg(home_league, season)
+        home_teams = home_payload.get("teams") or {}
         home_metrics = _lookup_team(home_teams, home_team)
 
         # 抓客队联赛（可能同联赛）
         if away_league == home_league:
-            away_teams = home_teams
+            away_payload = home_payload
         else:
-            away_html = _fetch_understat_html(away_league, season)
-            away_teams = _parse_understat_table(away_html)
-        away_metrics = _lookup_team(away_teams, away_team)
+            away_payload = load_league_xg(away_league, season)
+        away_metrics = _lookup_team(away_payload.get("teams") or {}, away_team)
 
         lg_info = UNDERSTAT_LEAGUES.get(home_league, {})
         lg_label = lg_info.get("label", home_league)
@@ -857,8 +760,17 @@ def supplement_xg_from_understat(
             UNDERSTAT_LEAGUES.get(away_league, {}).get("label", away_league),
             away_metrics,
         ) if away_metrics else ""
-        result["source_url"] = f"https://understat.com/league/{home_league}/{season}"
-        result["success"] = True
+        result["source_url"] = "\n".join(unique_non_empty([
+            str(payload.get("source_url", "")) for payload in (home_payload, away_payload)
+        ]))
+        result["source_label"] = "/".join(unique_non_empty([
+            str(payload.get("provider", "")) for payload in (home_payload, away_payload)
+        ]))
+        dates = [str(payload["data_as_of"]) for payload in (home_payload, away_payload) if payload.get("data_as_of")]
+        result["data_as_of"] = min(dates) if dates else ""
+        result["success"] = bool(home_metrics or away_metrics)
+        if not home_metrics or not away_metrics:
+            result["error"] = "xG 来源未匹配到完整双方球队数据"
 
     except Exception as exc:
         result["error"] = f"Understat 补采失败：{exc}"
@@ -1357,7 +1269,7 @@ def supplement_match_data(
                     result["elo_home"] = xg_result["elo_home"]
                     result["elo_away"] = xg_result["elo_away"]
                     if xg_result["source_url"]:
-                        result["sources"].append(f"Understat: {xg_result['source_url']}")
+                        result["sources"].append(f"{xg_result.get('source_label') or 'Understat'}: {xg_result['source_url']}")
                 else:
                     result["errors"].append(f"Understat: {xg_result.get('error', '未知错误')}")
             except Exception as exc:
@@ -1366,7 +1278,7 @@ def supplement_match_data(
     # 维度二：交锋记录 + 伤停阵容
     if need_flashscore:
         try:
-            fs_result = supplement_from_flashscore(home_team, away_team, match_time)
+            fs_result = supplement_from_flashscore(home_team, away_team, match_time, missing_fields=detail_fields)
             if fs_result["success"]:
                 if "head_to_head_summary" in detail_fields and fs_result["head_to_head_summary"]:
                     result["head_to_head_summary"] = fs_result["head_to_head_summary"]
@@ -1376,32 +1288,21 @@ def supplement_match_data(
                     result["recent_form_away"] = fs_result["recent_form_away"]
                 if "injury_or_lineup_notes" in detail_fields and fs_result["injury_or_lineup_notes"]:
                     result["injury_or_lineup_notes"] = fs_result["injury_or_lineup_notes"]
-                if fs_result["source_url"]:
+                if fs_result.get("sources"):
+                    result["sources"].extend(fs_result["sources"])
+                elif fs_result["source_url"]:
                     result["sources"].append(f"Flashscore: {fs_result['source_url']}")
             else:
                 result["errors"].append(f"Flashscore: {fs_result.get('error', '未知错误')}")
         except Exception as exc:
             result["errors"].append(f"Flashscore 异常: {exc}")
 
-        # Flashscore 未命中关键数据时，降级到 Soccerway
-        soccerway_fields = detail_fields.intersection(
-            {"head_to_head_summary", "injury_or_lineup_notes"}
-        )
-        if soccerway_fields and not all(result.get(field) for field in soccerway_fields):
+        # Soccerway 当前只解析伤停/阵容。
+        if "injury_or_lineup_notes" in detail_fields and not result["injury_or_lineup_notes"]:
             try:
                 sw_result = supplement_from_soccerway(home_team, away_team, match_time)
                 if sw_result["success"]:
-                    if (
-                        "head_to_head_summary" in soccerway_fields
-                        and sw_result["head_to_head_summary"]
-                        and not result["head_to_head_summary"]
-                    ):
-                        result["head_to_head_summary"] = sw_result["head_to_head_summary"]
-                    if (
-                        "injury_or_lineup_notes" in soccerway_fields
-                        and sw_result["injury_or_lineup_notes"]
-                        and not result["injury_or_lineup_notes"]
-                    ):
+                    if sw_result["injury_or_lineup_notes"]:
                         result["injury_or_lineup_notes"] = sw_result["injury_or_lineup_notes"]
                     if sw_result["source_url"]:
                         result["sources"].append(f"Soccerway: {sw_result['source_url']}")

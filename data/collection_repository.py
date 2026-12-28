@@ -2,6 +2,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from contextvars import ContextVar
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -17,6 +18,8 @@ READONLY_PRIMARY_URI = f"file:{PRIMARY_DB_PATH.as_posix()}?mode=ro&immutable=1"
 T = TypeVar("T")
 _MATCH_OPERATION_LOCKS: dict[str, Any] = {}
 _MATCH_OPERATION_LOCKS_GUARD = Lock()
+HISTORICAL_SETTLEMENT_ACTIVE = ContextVar("historical_settlement_active", default=False)
+_HISTORICAL_DATABASE_LOCK = RLock()
 _ACTIVE_RW_PATH: Path | None = None
 DEFAULT_ISSUE_RETENTION_COUNT = 90
 COLLECTION_FAILURE_PREFIX = "采集失败："
@@ -229,6 +232,18 @@ def _recovery_message() -> str:
     )
 
 
+def _serialize_historical_database_operation(operation):
+    @wraps(operation)
+    def _run(*args, **kwargs):
+        if HISTORICAL_SETTLEMENT_ACTIVE.get():
+            with _HISTORICAL_DATABASE_LOCK:
+                return operation(*args, **kwargs)
+        return operation(*args, **kwargs)
+
+    return _run
+
+
+@_serialize_historical_database_operation
 def _run_read(operation: Callable[[sqlite3.Connection], T]) -> T:
     rw_path = _resolve_rw_path()
     if rw_path is not None:
@@ -245,6 +260,7 @@ def _run_read(operation: Callable[[sqlite3.Connection], T]) -> T:
             return operation(conn)
 
 
+@_serialize_historical_database_operation
 def _run_write(operation: Callable[[sqlite3.Connection], T]) -> T:
     rw_path = _resolve_rw_path()
     if rw_path is None:
@@ -2800,6 +2816,7 @@ def get_feedback_summary(
     *,
     issues: list[str] | None = None,
     current_strategy_only: bool = False,
+    include_historical_review: bool = False,
 ) -> dict:
     from asian_handicap_math import settlement_state
 
@@ -2877,8 +2894,10 @@ def get_feedback_summary(
             "OR COALESCE(p.strategy_version, '') = 'review_model_v1' "
             "OR COALESCE(p.handicap_strategy_version, '') = 'review_model_v1'"
             ")",
-            *filters,
         ]
+        if include_historical_review:
+            review_filters = ["((" + " AND ".join(review_filters) + ") OR " + historical_filter + ")"]
+        review_filters.extend(filters)
         review_query = """
             SELECT
                 COUNT(*) AS review_model_matches,

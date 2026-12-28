@@ -75,6 +75,48 @@ class HistoricalReviewIsolationTests(unittest.TestCase):
             )
             conn.commit()
 
+    def test_history_summary_combines_review_and_post_match_settlements(self) -> None:
+        for roi_source in ("prediction_only", "replay_backfill"):
+            with self.subTest(roi_source=roi_source):
+                with closing(collection_repository.get_connection()) as conn:
+                    conn.execute(
+                        "UPDATE feedback_logs SET roi_source = ? WHERE match_id LIKE 'historical-%'",
+                        (roi_source,),
+                    )
+                    conn.commit()
+                summary = collection_repository.get_feedback_summary(
+                    issues=["26188"], include_historical_review=True,
+                )
+                self.assertEqual(summary["review_model_matches"], 4)
+                self.assertEqual(summary["review_model_wdl_hits"], 2)
+                self.assertEqual(summary["review_model_wdl_hit_rate"], 0.5)
+                self.assertEqual(summary["review_model_handicap_samples"], 3)
+                self.assertEqual(summary["review_model_handicap_hits"], 2)
+                self.assertAlmostEqual(summary["review_model_handicap_hit_rate"], 2 / 3)
+                self.assertEqual(summary["review_model_handicap_pushes"], 1)
+                self.assertEqual(summary["review_model_over_under_samples"], 4)
+                self.assertEqual(summary["review_model_over_under_hits"], 3)
+                self.assertEqual(summary["review_model_over_under_hit_rate"], 0.75)
+                self.assertEqual(summary["historical_review_matches"], 3)
+                self.assertEqual(summary["total_predictions"], 1)
+
+    def test_history_summary_keeps_post_match_settlements_within_issue_scope(self) -> None:
+        with closing(collection_repository.get_connection()) as conn:
+            conn.execute("UPDATE matches SET issue = '26189' WHERE match_id = 'historical-push'")
+            conn.execute("UPDATE prediction_runs SET issue = '26189' WHERE match_id = 'historical-push'")
+            conn.commit()
+        summary = collection_repository.get_feedback_summary(
+            issues=["26188"], include_historical_review=True,
+        )
+        self.assertEqual(summary["review_model_matches"], 3)
+        self.assertEqual(summary["review_model_wdl_hits"], 2)
+        self.assertEqual(summary["review_model_handicap_pushes"], 0)
+        self.assertEqual(summary["review_model_over_under_samples"], 3)
+        empty = collection_repository.get_feedback_summary(issues=[], include_historical_review=True)
+        self.assertEqual(empty["review_model_matches"], 0)
+        self.assertEqual(empty["review_model_handicap_samples"], 0)
+        self.assertEqual(empty["review_model_over_under_samples"], 0)
+
     def test_historical_analysis_stays_out_of_statistics_and_learning_after_replay_marking(self) -> None:
         for historical_roi_source in ("prediction_only", "replay_backfill"):
             with self.subTest(roi_source=historical_roi_source):

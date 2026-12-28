@@ -54,6 +54,19 @@ class HistoricalOverUnderStatisticsTests(unittest.TestCase):
                 )
             conn.commit()
 
+    def test_history_totals_combine_valid_samples_and_keep_pushes_separate(self) -> None:
+        for roi_source in ("prediction_only", "replay_backfill"):
+            with self.subTest(roi_source=roi_source), closing(repository.get_connection()) as conn:
+                conn.execute("UPDATE feedback_logs SET roi_source=? WHERE match_id NOT LIKE 'ordinary-%'", (roi_source,))
+                conn.commit()
+                summary = repository.get_feedback_summary(issues=["26188"], include_historical_review=True)
+                self.assertEqual(summary["review_model_over_under_samples"], 6)
+                self.assertEqual(summary["review_model_over_under_hits"], 4)
+                self.assertEqual(summary["review_model_over_under_pushes"], 2)
+                self.assertAlmostEqual(summary["review_model_over_under_hit_rate"], 2 / 3)
+                self.assertEqual(summary["historical_review_over_under_samples"], 5)
+                self.assertEqual(summary["historical_review_over_under_hits"], 3)
+
     def test_historical_totals_settle_and_stay_separate_from_prematch_statistics(self) -> None:
         for roi_source in ("prediction_only", "replay_backfill"):
             with self.subTest(roi_source=roi_source), closing(repository.get_connection()) as conn:

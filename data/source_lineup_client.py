@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any, Mapping
-from urllib.parse import quote_plus, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 from bs4 import BeautifulSoup
@@ -293,7 +294,8 @@ def normalize_flashscore_match_url(url: str) -> str:
     if not re.search(r"/(spiel|match|game)/", path, re.I):
         return ""
     normalized_path = f"{path}/"
-    return urlunparse(("https", parsed.netloc, normalized_path, "", "", ""))
+    query = urlencode([(key, value) for key, value in parse_qsl(parsed.query) if key == "mid" and re.fullmatch(r"[A-Za-z0-9]+", value)])
+    return urlunparse(("https", parsed.netloc, normalized_path, "", query, ""))
 
 
 def normalize_rotowire_url(url: str) -> str:
@@ -306,7 +308,8 @@ def normalize_rotowire_url(url: str) -> str:
         return ""
     if any(skip in folded_path for skip in ("/news", "/player", "/daily", "/rankings")):
         return ""
-    return urlunparse(("https", parsed.netloc or "www.rotowire.com", path or "/soccer", "", "", ""))
+    query = urlencode([(key, value) for key, value in parse_qsl(parsed.query) if key == "league"])
+    return urlunparse(("https", parsed.netloc or "www.rotowire.com", path or "/soccer", "", query, ""))
 
 
 def normalize_transfermarkt_absence_url(url: str) -> str:
@@ -552,31 +555,6 @@ def _compact_preview_lines(text: str, limit: int = 18) -> list[str]:
     return unique_non_empty(lines)
 
 
-def _rotowire_section_lines(body_text: str) -> list[str]:
-    keywords = (
-        "expected lineups",
-        "probable lineups",
-        "confirmed lineups",
-        "projected lineups",
-        "injuries",
-        "suspensions",
-        "team news",
-        "doubtful",
-        "questionable",
-    )
-    lines = [normalize_text(line) for line in (body_text or "").splitlines()]
-    lines = [line for line in lines if line]
-    selected: list[str] = []
-    for index, line in enumerate(lines):
-        folded = ascii_fold(line)
-        if not any(keyword in folded for keyword in keywords) and not re.search(r"\bout\b", folded):
-            continue
-        start = max(0, index - 2)
-        end = min(len(lines), index + 10)
-        selected.extend(lines[start:end])
-    return _compact_preview_lines("\n".join(selected), limit=22)
-
-
 def parse_missing_side_text(text: str, status: str) -> list[dict[str, str]]:
     lines = [normalize_text(line) for line in (text or "").splitlines() if normalize_text(line)]
     results: list[dict[str, str]] = []
@@ -786,29 +764,64 @@ def build_structured_lineup_data(raw_payload: Mapping[str, Any]) -> dict[str, An
     }
 
 
-def build_rotowire_structured_data(body_text: str, page_url: str, page_title: str) -> dict[str, Any]:
-    section_lines = _rotowire_section_lines(body_text)
-    joined = "\n".join(section_lines)
-    missing_items: list[dict[str, str]] = []
-    for line in section_lines:
-        folded = ascii_fold(line)
-        if not any(keyword in folded for keyword in ("injur", "out", "doubtful", "questionable", "suspended")):
+def build_rotowire_structured_data(
+    html: str, page_url: str, page_title: str,
+    home_name: str = "", away_name: str = "", match_date: str = "",
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"provider": "RotoWire", "page_url": page_url, "page_title": page_title}
+    soup = BeautifulSoup(html or "", "html.parser")
+    range_start = re.search(r"Starting lineups for ([A-Za-z]+) \d{1,2}, (\d{4})", soup.get_text(" ", strip=True))
+    for card in soup.select(".lineup"):
+        home = card.select_one(".lineup__mteam.is-home")
+        away = card.select_one(".lineup__mteam.is-visit")
+        if not home_name or not away_name or home is None or away is None:
             continue
-        status = "doubtful" if "doubt" in folded or "questionable" in folded else "out"
-        missing_items.extend(parse_missing_side_text(line, status))
-
-    structured = build_structured_lineup_data(
-        {
-            "provider": "RotoWire",
-            "lineup_home": parse_lineup_side_text(joined),
-            "lineup_away": [],
-            "missing_home": missing_items[:8],
-            "missing_away": [],
-            "page_url": page_url,
-            "page_title": page_title,
-        }
-    )
-    structured["raw_summary"] = joined
+        if any(
+            [word for word in re.findall(r"[a-z0-9]+", ascii_fold(tag.get_text(" ", strip=True))) if word not in TEAM_NAME_STOPWORDS]
+            != [word for word in re.findall(r"[a-z0-9]+", ascii_fold(name)) if word not in TEAM_NAME_STOPWORDS]
+            for tag, name in ((home, home_name), (away, away_name))
+        ):
+            continue
+        clock = card.select_one(".lineup__time")
+        try:
+            requested = datetime.fromisoformat(match_date).date()
+            stamp = normalize_text(clock.get_text(" ", strip=True)) if clock is not None else ""
+            year = int(range_start.group(2)) if range_start else requested.year
+            source_time = datetime.strptime(f"{year} {stamp}", "%Y %B %d %I:%M %p ET")
+            if range_start and source_time.month < datetime.strptime(range_start.group(1), "%B").month:
+                source_time = source_time.replace(year=year + 1)
+            source_date = source_time.replace(tzinfo=ZoneInfo("America/New_York")).astimezone(ZoneInfo("Asia/Shanghai")).date()
+            if source_date != requested:
+                continue
+        except (ValueError, ZoneInfoNotFoundError):
+            continue
+        for side, css_side in (("home", "is-home"), ("away", "is-visit")):
+            players: list[str] = []
+            missing: list[dict[str, str]] = []
+            for row in card.select(f".lineup__list.{css_side} .lineup__player"):
+                player = row.select_one('a[href*="/soccer/player/"]')
+                if player is None:
+                    continue
+                name = normalize_player_name(player.get("title") or player.get_text(" ", strip=True))
+                if not name:
+                    continue
+                injury = row.select_one(".lineup__inj")
+                if injury is None:
+                    players.append(name)
+                else:
+                    status = normalize_text(injury.get_text(" ", strip=True)).upper()
+                    if status in {"OUT", "SUS", "QUES"}:
+                        missing.append({"player": name, "reason": {"OUT": "缺阵", "SUS": "停赛", "QUES": "出战成疑"}[status], "status": "doubtful" if status == "QUES" else "out"})
+            payload[f"lineup_{side}"] = players
+            payload[f"missing_{side}"] = missing
+        break
+    structured = build_structured_lineup_data(payload)
+    structured["raw_summary"] = "\n".join((
+        f"主队阵容：{format_lineup_side(structured['home_lineup'])}",
+        f"客队阵容：{format_lineup_side(structured['away_lineup'])}",
+        f"主队伤停：{format_missing_side(structured['home_missing'])}",
+        f"客队伤停：{format_missing_side(structured['away_missing'])}",
+    )) if any(structured[key] for key in ("home_lineup", "away_lineup", "home_missing", "away_missing")) else ""
     structured["lineup_url"] = page_url
     return structured
 
@@ -952,16 +965,27 @@ def fetch_flashscore_structured_data(
 def fetch_rotowire_structured_data(
     browser: PlaywrightCliBrowser,
     rotowire_url: str,
+    home_name: str = "", away_name: str = "", match_date: str = "",
 ) -> tuple[dict[str, Any], str]:
-    browser.goto(rotowire_url)
+    page_url = rotowire_url
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(rotowire_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            response.raise_for_status()
+            html = response.text
+            page_url = response.url
+    except requests.RequestException:
+        html = browser.fetch_html(rotowire_url)
+        page_url = browser.page_url()
+    soup = BeautifulSoup(html, "html.parser")
     structured = build_rotowire_structured_data(
-        browser.body_text(),
-        browser.page_url(),
-        browser.title(),
+        html, page_url, soup.title.get_text(" ", strip=True) if soup.title else "",
+        home_name, away_name, match_date,
     )
     if not structured.get("raw_summary"):
-        raise RuntimeError("RotoWire 页面未解析到伤停/阵容相关文本")
-    return structured, browser.page_url()
+        raise RuntimeError("RotoWire 页面未命中同日期双方球队的具体伤停/阵容")
+    return structured, page_url
 
 
 def fetch_transfermarkt_structured_data(
@@ -987,14 +1011,17 @@ def supplement_injury_or_lineup_notes_from_rotowire(
     away_name: str,
     match_date: str,
 ) -> LineupSupplementResult:
-    rotowire_url, engine = discover_rotowire_url(browser, home_name, away_name, match_date)
-    if not rotowire_url:
-        return LineupSupplementResult(
-            notes=build_failure_notes(),
-            remarks=[f"伤停/阵容替补源 RotoWire 未命中：查询={home_name} vs {away_name}"],
-        )
-
-    structured_data, page_url = fetch_rotowire_structured_data(browser, rotowire_url)
+    rotowire_url, engine = "https://www.rotowire.com/soccer/lineups.php", "direct"
+    try:
+        structured_data, page_url = fetch_rotowire_structured_data(browser, rotowire_url, home_name, away_name, match_date)
+    except Exception:
+        rotowire_url, engine = discover_rotowire_url(browser, home_name, away_name, match_date)
+        if not rotowire_url:
+            return LineupSupplementResult(
+                notes=build_failure_notes(),
+                remarks=[f"伤停/阵容替补源 RotoWire 未命中：查询={home_name} vs {away_name}; date={match_date}"],
+            )
+        structured_data, page_url = fetch_rotowire_structured_data(browser, rotowire_url, home_name, away_name, match_date)
     source_links = unique_non_empty([rotowire_url, page_url])
     source_labels = ["RotoWire"]
     notes = build_notes(structured_data, source_labels)
@@ -1005,8 +1032,8 @@ def supplement_injury_or_lineup_notes_from_rotowire(
         source_labels=source_labels,
         remarks=remarks,
         structured_data=structured_data,
-        lineup_found=bool(structured_data.get("raw_summary") or structured_data.get("home_lineup")),
-        injury_found=bool(structured_data.get("home_missing") or structured_data.get("raw_summary")),
+        lineup_found=bool(structured_data.get("home_lineup") or structured_data.get("away_lineup")),
+        injury_found=bool(structured_data.get("home_missing") or structured_data.get("away_missing")),
     )
 
 

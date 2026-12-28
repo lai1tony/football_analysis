@@ -505,9 +505,9 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
         ):
             value = source_market_value_client.fetch_team_market_value_via_anysearch("Chelsea", "英超")
 
-        self.assertAlmostEqual(value.value_eur_m, 267.0)
-        self.assertEqual(value.source_label, "AnySearch partial Transfermarkt")
-        self.assertIn("source: AnySearch partial Transfermarkt", value.summary)
+        self.assertEqual(value.value_eur_m, 0.0)
+        self.assertEqual(value.summary, "")
+        self.assertIn("AnySearch value not parsed", value.error)
 
     def test_anysearch_market_value_rejects_amount_not_near_team_name(self):
         search_output = """
@@ -672,11 +672,11 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
         self.assertEqual(analysis["recent_form_home"], "")
         self.assertFalse(analysis.get("market_value_summary"))
         mock_market_value.assert_not_called()
-        self.assertEqual(calls.count(("playwright", "recent_form_home")), 1)
+        self.assertEqual(calls.count(("playwright", "recent_form_home")), 0)
         self.assertNotIn(("playwright", "market_value_summary"), calls)
         self.assertNotIn(("anysearch", "market_value_summary"), calls)
-        self.assertIn(("playwright", "recent_form_home"), calls)
-        self.assertIn(("anysearch", "recent_form_home"), calls)
+        self.assertNotIn(("playwright", "recent_form_home"), calls)
+        self.assertNotIn(("anysearch", "recent_form_home"), calls)
         self.assertIn("recent_form_home: status=missing", analysis["collection_quality_summary"])
         self.assertNotIn("https://example.test/form", analysis["media_source_links"])
 
@@ -768,15 +768,9 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
                 required_fields=["recent_form_home", "recent_form_away"],
             )
 
-        browser_factory.assert_called_once()
-        browser.close.assert_called_once()
-        self.assertEqual(playwright_search.call_count, 2)
-        self.assertTrue(
-            all(
-                call.kwargs["browser"] is browser
-                for call in playwright_search.call_args_list
-            )
-        )
+        browser_factory.assert_not_called()
+        browser.close.assert_not_called()
+        playwright_search.assert_not_called()
 
     def test_supplement_match_data_queries_only_requested_field_sources(self):
         flashscore = {

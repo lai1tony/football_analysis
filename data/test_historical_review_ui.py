@@ -1,7 +1,7 @@
 import re
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import app as web_app_module
 
@@ -108,6 +108,29 @@ class HistoricalReviewUITests(unittest.TestCase):
         historical_panel = body.split("历史复盘结算统计", 1)[1].split("</section>", 1)[0]
         self.assertIn("50.0%", historical_panel)
         self.assertIn("100.0%", historical_panel)
+
+    def test_history_sidebar_requests_combined_stats_without_changing_current_issue(self):
+        history = {"review_model_matches": 4, "review_model_wdl_hit_rate": 0.5}
+        current = {"historical_review_matches": 3, "historical_review_wdl_hit_rate": 1 / 3}
+        with (
+            patch.object(web_app_module, "_ensure_db_initialized"),
+            patch.object(web_app_module, "get_database_status", return_value={"read_only": True, "message": ""}),
+            patch.object(web_app_module, "list_matches_by_issue", return_value=[]),
+            patch.object(web_app_module, "list_issues", return_value=["26189", "26188"]),
+            patch.object(web_app_module, "list_pending_manual_review_runs", return_value=[]),
+            patch.object(web_app_module, "get_collection_stats", return_value={}),
+            patch.object(web_app_module, "build_sections", return_value=[]),
+            patch.object(web_app_module, "get_feedback_summary", side_effect=[history, current]) as summary,
+            patch.object(web_app_module, "render_template", return_value="ok") as render,
+        ):
+            response = web_app_module.app.test_client().get("/?issue=26189")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(summary.call_args_list, [
+            call(issues=["26188"], current_strategy_only=False, include_historical_review=True),
+            call("26189"),
+        ])
+        self.assertEqual(render.call_args.kwargs["review_model_feedback_summary"], history)
+        self.assertEqual(render.call_args.kwargs["prediction_result_summary"], current)
 
     def test_historical_totals_prediction_settlement_and_statistics_are_visible(self):
         self.run.update(over_under_line=2.75, over_under_prediction="over", over_under_prediction_status="completed")

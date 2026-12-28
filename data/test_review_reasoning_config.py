@@ -32,14 +32,18 @@ class FakeHTTPResponse:
 class ReviewReasoningConfigTests(unittest.TestCase):
     def test_reasoning_effort_normalizes_values_and_defaults_to_high(self) -> None:
         for value, expected in (("low", "low"), ("medium", "medium"), ("high", "high"),
-                                (" LOW ", "low"), ("", "high"), ("invalid", "high")):
+                                ("xhigh", "xhigh"), (" XHIGH ", "xhigh"),
+                                (" LOW ", "low"), ("", "xhigh"), ("invalid", "xhigh")):
             with self.subTest(value=value):
                 self.assertEqual(config_service.get_review_reasoning_effort(value), expected)
         with patch.dict(os.environ, {"COLLECTION_REVIEW_REASONING_EFFORT": "medium"}):
             self.assertEqual(config_service.get_review_reasoning_effort(), "medium")
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(config_service.get_review_reasoning_effort(), "xhigh")
 
     def test_config_page_selects_default_and_saved_reasoning_effort(self) -> None:
-        for value, expected in ((None, "high"), ("low", "low"), ("medium", "medium"), ("invalid", "high")):
+        for value, expected in ((None, "xhigh"), ("low", "low"), ("medium", "medium"),
+                                ("high", "high"), ("xhigh", "xhigh"), ("invalid", "xhigh")):
             config = {} if value is None else {"COLLECTION_REVIEW_REASONING_EFFORT": value}
             with (
                 self.subTest(value=value),
@@ -50,11 +54,15 @@ class ReviewReasoningConfigTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             page = response.get_data(as_text=True)
             self.assertIn(f'value="{expected}" selected', page)
+            self.assertIn('value="xhigh"', page)
+            self.assertIn("极高", page)
+            self.assertIn("默认极高", page)
             self.assertIn('name="COLLECTION_REVIEW_REASONING_EFFORT"', page)
             self.assertIn("reasoning_effort: document.getElementById('COLLECTION_REVIEW_REASONING_EFFORT').value", page)
 
     def test_config_save_persists_validated_reasoning_effort(self) -> None:
-        for value, expected in (("low", "low"), ("medium", "medium"), ("high", "high"), ("invalid", "high")):
+        for value, expected in (("low", "low"), ("medium", "medium"), ("high", "high"),
+                                ("xhigh", "xhigh"), ("", "xhigh"), ("invalid", "xhigh")):
             with (
                 self.subTest(value=value),
                 patch("app.load_env_config", return_value={"UNRELATED": "keep"}),
@@ -72,11 +80,11 @@ class ReviewReasoningConfigTests(unittest.TestCase):
         with patch("app.test_collection_api", return_value={"success": True}) as probe:
             response = app_module.app.test_client().post("/config/test-collection", data={
                 "base_url": "https://example.com/v1", "api_key": "key", "model": "model",
-                "max_tokens": "1234", "reasoning_effort": "low",
+                "max_tokens": "1234", "reasoning_effort": "xhigh",
             })
         self.assertEqual(response.status_code, 200)
         probe.assert_called_once_with(
-            "https://example.com/v1", "key", "model", max_tokens="1234", reasoning_effort="low",
+            "https://example.com/v1", "key", "model", max_tokens="1234", reasoning_effort="xhigh",
         )
 
     def test_prediction_and_connectivity_send_reasoning_effort_and_temperature(self) -> None:
@@ -85,7 +93,7 @@ class ReviewReasoningConfigTests(unittest.TestCase):
             "match_time": "2026-12-20 20:00:00", "collected_at": "2026-12-20 10:00:00",
             "asian_handicap_summary": "500亚盘单公司 初盘 0.90/平手/0.95 -> 即时 0.88/平手/0.98",
         }
-        for effort in ("low", "medium", "high", ""):
+        for effort in ("low", "medium", "high", "xhigh", ""):
             with (
                 self.subTest(effort=effort),
                 patch.dict(os.environ, {
@@ -109,11 +117,11 @@ class ReviewReasoningConfigTests(unittest.TestCase):
             for call in request.call_args_list:
                 payload = json.loads(call.args[0].data)
                 self.assertEqual(payload["temperature"], 0.5)
-                self.assertEqual(payload["reasoning_effort"], effort or "high")
+                self.assertEqual(payload["reasoning_effort"], effort or "xhigh")
 
     def test_json_format_fallback_preserves_reasoning_effort_and_temperature(self) -> None:
         with (
-            patch.dict(os.environ, {"COLLECTION_REVIEW_REASONING_EFFORT": "medium"}),
+            patch.dict(os.environ, {"COLLECTION_REVIEW_REASONING_EFFORT": "xhigh"}),
             patch("prediction_engine.request_openai_compatible_chat", side_effect=[
                 RuntimeError("response_format json_object unsupported"), {"content": "{}"},
             ]) as request,
@@ -124,7 +132,7 @@ class ReviewReasoningConfigTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         for call in request.call_args_list:
             self.assertEqual(call.kwargs["temperature"], 0.5)
-            self.assertEqual(call.kwargs["extra_payload"], {"reasoning_effort": "medium"})
+            self.assertEqual(call.kwargs["extra_payload"], {"reasoning_effort": "xhigh"})
         self.assertNotIn("response_format", request.call_args.kwargs)
 
 

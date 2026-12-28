@@ -62,7 +62,7 @@ from asian_handicap_math import settlement_state
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261227-02"
+APP_VERSION = "Ver20261228-05"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 
@@ -489,10 +489,10 @@ def _run_historical_settlement(issue: str = "", progress_callback=None) -> dict:
                 completed_items=index - 1,
                 current_item_index=index,
                 current_item_label=f"期号 {historical_issue}",
-                current_step="历史赛果结算",
-                message=f"正在结算第 {index}/{total_issues} 个历史期号：{historical_issue}",
+                current_step="历史赛果同步与重新预测结算",
+                message=f"正在同步、预测并结算第 {index}/{total_issues} 个历史期号：{historical_issue}",
             )
-        result = settle_issue_results(historical_issue)
+        result = settle_issue_results(historical_issue, refresh_prediction=True)
         result_synced_count += int(result.get("result_synced_count", 0) or 0)
         settled_count += int(result.get("settled_count", 0) or 0)
         skipped_count += int(result.get("skipped_count", 0) or 0)
@@ -711,6 +711,7 @@ def index():
     review_model_feedback_summary = get_feedback_summary(
         issues=_historical_issues_before(selected_issue),
         current_strategy_only=False,
+        include_historical_review=True,
     )
     prediction_result_summary = get_feedback_summary(selected_issue or None)
     # Current predictions only measure hits; legacy Top 3 betting picks are hidden.

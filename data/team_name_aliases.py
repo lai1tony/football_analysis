@@ -38,8 +38,8 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "利物浦": ["Liverpool"],
     "曼城": ["Manchester City"],
     "曼彻斯特城": ["Manchester City"],
-    "曼联": ["Manchester United"],
-    "曼彻斯特联": ["Manchester United"],
+    "曼联": ["Manchester United", "Manchester Utd"],
+    "曼彻斯特联": ["Manchester United", "Manchester Utd"],
     "纽卡": ["Newcastle United", "Newcastle"],
     "纽卡斯尔": ["Newcastle United", "Newcastle"],
     "纽卡斯尔联": ["Newcastle United", "Newcastle"],
@@ -63,19 +63,19 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "皇马": ["Real Madrid"],
     "巴塞罗那": ["Barcelona"],
     "巴萨": ["Barcelona"],
-    "马德里竞技": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid"],
-    "马竞": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid"],
-    "马竞技": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid"],  # 500.com 截断
-    "毕尔巴鄂竞技": ["Athletic Club"],
-    "毕尔巴鄂": ["Athletic Club"],
-    "毕尔巴": ["Athletic Club"],  # 500.com 截断写法
+    "马德里竞技": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid", "Atl. Madrid"],
+    "马竞": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid", "Atl. Madrid"],
+    "马竞技": ["Atlético de Madrid", "Atletico de Madrid", "Atletico Madrid", "Atl. Madrid"],  # 500.com 截断
+    "毕尔巴鄂竞技": ["Athletic Club", "Ath Bilbao"],
+    "毕尔巴鄂": ["Athletic Club", "Ath Bilbao"],
+    "毕尔巴": ["Athletic Club", "Ath Bilbao"],  # 500.com 截断写法
     "塞维利亚": ["Sevilla"],
     "塞维利": ["Sevilla"],  # 500.com 截断
     "皇家社会": ["Real Sociedad"],
     "皇社": ["Real Sociedad"],
     "社会": ["Real Sociedad"],  # 500.com 截断（"皇家社会"）
-    "贝蒂斯": ["Real Betis"],
-    "皇家贝蒂斯": ["Real Betis"],
+    "贝蒂斯": ["Real Betis", "Betis"],
+    "皇家贝蒂斯": ["Real Betis", "Betis"],
     "比利亚雷亚尔": ["Villarreal"],
     "比利亚雷": ["Villarreal"],  # 500.com 截断
     "瓦伦西亚": ["Valencia"],
@@ -122,7 +122,7 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "米兰": ["AC Milan", "Milan"],
     "尤文图斯": ["Juventus"],
     "尤文": ["Juventus"],
-    "罗马": ["Roma"],
+    "罗马": ["Roma", "AS Roma"],
     "拉齐奥": ["Lazio"],
     "那不勒斯": ["Napoli"],
     "那不勒": ["Napoli"],  # 500.com 截断
@@ -152,8 +152,8 @@ TEAM_ALIASES: dict[str, list[str]] = {
     # ============ 德甲 Bundesliga ============
     "拜仁": ["FC Bayern Munich", "Bayern Munich"],
     "拜仁慕尼黑": ["FC Bayern Munich", "Bayern Munich"],
-    "多特": ["Borussia Dortmund"],
-    "多特蒙德": ["Borussia Dortmund"],
+    "多特": ["Borussia Dortmund", "Dortmund"],
+    "多特蒙德": ["Borussia Dortmund", "Dortmund"],
     "勒沃库森": ["Bayer 04 Leverkusen", "Bayer Leverkusen"],
     "勒沃": ["Bayer 04 Leverkusen", "Bayer Leverkusen"],  # 500.com 截断
     "莱比锡": ["RasenBallsport Leipzig", "RB Leipzig"],
@@ -164,8 +164,8 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "斯图加": ["VfB Stuttgart", "Stuttgart"],  # 500.com 截断
     "沃尔夫斯堡": ["Wolfsburg"],
     "沃尔夫": ["Wolfsburg"],  # 500.com 截断
-    "门兴": ["Borussia Mönchengladbach", "Borussia Monchengladbach", "Borussia M.Gladbach"],
-    "门兴格拉德巴赫": ["Borussia Mönchengladbach", "Borussia Monchengladbach", "Borussia M.Gladbach"],
+    "门兴": ["Borussia Mönchengladbach", "Borussia Monchengladbach", "Borussia M.Gladbach", "B. Monchengladbach"],
+    "门兴格拉德巴赫": ["Borussia Mönchengladbach", "Borussia Monchengladbach", "Borussia M.Gladbach", "B. Monchengladbach"],
     "弗赖堡": ["SC Freiburg", "Freiburg"],
     "美因茨": ["Mainz 05", "Mainz"],
     "霍芬海姆": ["Hoffenheim"],
@@ -234,7 +234,7 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "莫斯科迪纳摩": ["Dinamo Moscow", "Dynamo Moscow"],
     "迪纳摩": ["Dinamo Moscow", "Dynamo Moscow"],
     "克拉斯诺达尔": ["Krasnodar"],
-    "罗斯托夫": ["FC Rostov", "Rostov"],
+    "罗斯托夫": ["FC Rostov", "Rostov", "FK Rostov"],
     "格罗兹尼": ["Akhmat Grozny"],
     "阿赫马特": ["Akhmat Grozny"],
     "下诺夫哥罗德": ["Pari Nizhny Novgorod"],

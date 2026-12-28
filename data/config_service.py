@@ -95,7 +95,7 @@ def get_review_max_tokens(value: Any | None = None) -> int:
 def get_review_reasoning_effort(value: Any | None = None) -> str:
     raw_value = os.getenv("COLLECTION_REVIEW_REASONING_EFFORT", "") if value is None else value
     effort = str(raw_value or "").strip().lower()
-    return effort if effort in {"low", "medium", "high"} else "high"
+    return effort if effort in {"low", "medium", "high", "xhigh"} else "xhigh"
 
 
 def _candidate_chat_endpoints(base_url: str) -> list[str]:
@@ -330,6 +330,7 @@ def request_openai_compatible_chat(
     retry_backoff_seconds: float = 4.0,
     min_interval_seconds: float = 0.0,
     serialize_requests: bool = False,
+    pace_requests: bool = False,
     require_non_empty_content: bool = False,
     extra_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -357,7 +358,13 @@ def request_openai_compatible_chat(
         for endpoint in _candidate_chat_endpoints(base_url):
             attempt = 0
             while True:
-                _wait_for_request_slot(bucket, min_interval_seconds)
+                if pace_requests:
+                    paced_bucket = f"parallel:{bucket}"
+                    with _get_request_lock(paced_bucket):
+                        _wait_for_request_slot(paced_bucket, min_interval_seconds)
+                        _OPENAI_LAST_REQUEST_AT[paced_bucket] = time.monotonic()
+                else:
+                    _wait_for_request_slot(bucket, min_interval_seconds)
                 request = urllib.request.Request(
                     endpoint,
                     data=json.dumps(payload).encode("utf-8"),

@@ -465,6 +465,7 @@ def apply_unified_collection_strategy(
     required_fields: list[str],
     missing_fields: list[str] | None = None,
     allow_fallback: bool = True,
+    attempted_fields: set[str] | None = None,
 ) -> dict[str, Any]:
     allow_fallback = allow_fallback and os.environ.get(
         "FOOTBALL_SKIP_EXTERNAL_SUPPLEMENT", ""
@@ -475,6 +476,7 @@ def apply_unified_collection_strategy(
     target_fields = list(
         dict.fromkeys(required_fields if missing_fields is None else missing_fields)
     )
+    attempted_fields = attempted_fields if attempted_fields is not None else set()
 
     for field in required_fields:
         if _has_usable_value(analysis, field):
@@ -490,8 +492,11 @@ def apply_unified_collection_strategy(
             )
 
     current_missing = [
-        field for field in target_fields if not _has_usable_value(analysis, field)
+        field for field in target_fields
+        if not _has_usable_value(analysis, field) and field not in attempted_fields
     ]
+    if allow_fallback:
+        attempted_fields.update(current_missing)
     if allow_fallback and "market_value_summary" in current_missing:
         market_sources, market_errors = _apply_market_value(match, analysis)
         sources.extend(market_sources)
@@ -499,10 +504,10 @@ def apply_unified_collection_strategy(
 
     current_missing = [
         field
-        for field in target_fields
+        for field in current_missing
         if not _has_usable_value(analysis, field)
     ]
-    if allow_fallback:
+    if allow_fallback and current_missing:
         playwright_sources, playwright_errors = _apply_playwright_supplement(
             match,
             analysis,
@@ -510,27 +515,6 @@ def apply_unified_collection_strategy(
         )
         sources.extend(playwright_sources)
         remarks.extend(playwright_errors)
-
-    playwright_browser: PlaywrightCliBrowser | None = None
-    playwright_browser_error = ""
-
-    def _get_playwright_browser() -> PlaywrightCliBrowser:
-        nonlocal playwright_browser, playwright_browser_error
-        if playwright_browser_error:
-            raise RuntimeError(playwright_browser_error)
-        if playwright_browser is None:
-            try:
-                if os.environ.get(
-                    "FOOTBALL_SKIP_PLAYWRIGHT_FIELD_FALLBACK", ""
-                ).strip() == "1":
-                    raise RuntimeError("FOOTBALL_SKIP_PLAYWRIGHT_FIELD_FALLBACK=1")
-                playwright_browser = PlaywrightCliBrowser(
-                    PlaywrightCliSettings.from_env()
-                )
-            except Exception as exc:  # noqa: BLE001
-                playwright_browser_error = str(exc)
-                raise
-        return playwright_browser
 
     for field in required_fields:
         if _has_usable_value(analysis, field) and not any(event.field == field for event in events):
@@ -572,66 +556,17 @@ def apply_unified_collection_strategy(
                 )
             )
             continue
-        try:
-            search_browser = playwright_browser
-            if search_browser is None and _build_queries(field, match):
-                search_browser = _get_playwright_browser()
-            summary, field_sources, query = _playwright_search_field(
-                field,
-                match,
-                browser=search_browser,
-            )
-            if summary and _is_field_search_summary_usable(field, summary):
-                analysis[field] = summary
-                sources.extend(field_sources)
-                events.append(
-                    StrategyEvent(
-                        dimension=_dimension_for_field(field),
-                        field=field,
-                        stage="playwright-cli",
-                        source="search",
-                        status="success",
-                        quality=0.52,
-                        detail=query[:160],
-                    )
-                )
-                continue
-        except Exception as exc:  # noqa: BLE001
-            remarks.append(f"UnifiedStrategy Playwright {field}: {exc}")
-
-        try:
-            summary, field_sources, query = _anysearch_field(field, match)
-            if summary and _is_field_search_summary_usable(field, summary):
-                analysis[field] = summary
-                sources.extend(field_sources)
-                events.append(
-                    StrategyEvent(
-                        dimension=_dimension_for_field(field),
-                        field=field,
-                        stage="anysearch",
-                        source="search",
-                        status="success",
-                        quality=0.45,
-                        detail=query[:160],
-                    )
-                )
-                continue
-        except Exception as exc:  # noqa: BLE001
-            remarks.append(f"UnifiedStrategy AnySearch {field}: {exc}")
-
         events.append(
             StrategyEvent(
                 dimension=_dimension_for_field(field),
                 field=field,
-                stage="anysearch",
-                source="search",
+                stage="playwright-cli" if field in current_missing else "existing",
+                source="external supplement" if field in current_missing else "existing",
                 status="missing",
                 quality=0.0,
+                detail="未取得可信字段数据；搜索标题和摘要不能作为采集值",
             )
         )
-
-    if playwright_browser is not None:
-        playwright_browser.close()
 
     _append_sources(analysis, sources)
     _append_remarks(analysis, remarks)
