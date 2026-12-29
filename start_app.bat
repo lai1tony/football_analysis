@@ -3,7 +3,7 @@ setlocal EnableExtensions
 pushd "%~dp0"
 
 set "PORT=5050"
-set "APP_URL=http://127.0.0.1:5050/?_v=Ver20261228-05"
+set "APP_URL=http://127.0.0.1:5050/?_v=Ver20261229-07"
 set "PY_EXE=%CD%\.venv\Scripts\python.exe"
 set "APP_PY=%CD%\data\app.py"
 

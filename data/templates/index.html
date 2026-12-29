@@ -212,6 +212,26 @@
             >结算历史</button>
           </form>
         </div>
+        {% if review_model_unreviewed_matches %}
+        <div class="source-remark-block">
+          <div class="source-remark-title">本期摘要模型未复核：{{ review_model_unreviewed_matches|length }} 场</div>
+          <div class="source-remark-list">
+            {% for match in review_model_unreviewed_matches %}
+            <div class="source-remark-item">{{ match['label'] }}{% if match['reason'] %}（{{ match['reason'] }}）{% endif %}</div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+        {% if collection_issue_matches %}
+        <div class="source-remark-block">
+          <div class="source-remark-title">本期采集异常：{{ collection_issue_matches|length }} 场</div>
+          <div class="source-remark-list">
+            {% for match in collection_issue_matches %}
+            <div class="source-remark-item">{{ match['label'] }}{% if match['reason'] %}（{{ match['reason'] }}）{% endif %}</div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
       </div>
 
       <div class="panel">

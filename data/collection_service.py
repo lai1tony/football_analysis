@@ -104,6 +104,7 @@ FIELD_GROUPS = [
             "european_odds_movement_summary",
             "asian_handicap_summary",
             "betting_ratio_summary",
+            "over_under_summary",
         ],
     ),
     (
@@ -177,6 +178,7 @@ OPTIONAL_DIMENSION_FIELDS = {
     "betting_heat_summary",
     "injury_or_lineup_notes",
     "head_to_head_summary",
+    "over_under_summary",
 }
 BATCH_FAST_MODE_RETRY_FIELDS = ("elo_home", "elo_away", "market_value_summary")
 ASIAN_HANDICAP_REQUIRED_FIELD = "asian_handicap_summary"
@@ -669,6 +671,22 @@ def _is_summary_review_remark(line: str) -> bool:
     )
 
 
+def get_summary_review_unavailable_reason(data: Mapping[str, Any] | None) -> str:
+    if data is None:
+        return ""
+    for line in split_lines(str(_field_value(data, "remarks", "") or "")):
+        if line.startswith("摘要模型未复核："):
+            return line
+    for line in split_lines(str(_field_value(data, "collection_quality_summary", "") or "")):
+        if line.startswith("summary_review.status=") and any(
+            f"summary_review.status={status};" in line
+            for status in ("skipped", "failed")
+        ):
+            reason = line.partition("; reason=")[2].strip()
+            return "摘要模型未复核：" + (reason or "摘要模型未配置或调用失败")
+    return ""
+
+
 def rerun_summary_review(
     issue: str | None = None,
     *,
@@ -826,20 +844,10 @@ def get_collection_failure_reason(data: Mapping[str, Any] | None) -> str:
     if not normalize_text(str(_field_value(data, "collected_at", "") or "")):
         return "当前场次未采集，请先采集"
 
+    # Summary-model availability is review metadata; only missing collected dimensions block prediction.
     has_payload = has_required_dimension_payload(data)
     missing = get_missing_required_dimensions(data) if has_payload else []
     remarks = str(_field_value(data, "remarks", "") or "")
-    quality_summary = str(_field_value(data, "collection_quality_summary", "") or "")
-    for line in split_lines(remarks):
-        if line.startswith("摘要模型未复核："):
-            return line
-    for line in split_lines(quality_summary):
-        if line.startswith("summary_review.status=") and any(
-            f"summary_review.status={status};" in line
-            for status in ("skipped", "failed")
-        ):
-            reason = line.partition("; reason=")[2].strip()
-            return "摘要模型未复核：" + (reason or "摘要模型未配置或调用失败")
     for line in split_lines(remarks):
         if line.startswith(
             (MISSING_DIMENSION_PREFIX, SUMMARY_REVIEW_FAILURE_PREFIX)
@@ -2174,21 +2182,35 @@ def _format_asian_handicap_summary(
             EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"]),
         ),
     )
+    preferred_quotes = [
+        quote for bookmaker in ("Bet365", "立博")
+        for quote in valid_quotes
+        if quote["bookmaker"] == bookmaker
+    ]
+    analysis_quotes = preferred_quotes or [selected]
 
-    def _format_quote(prefix: str) -> str:
-        line = selected[f"{prefix}_line"]
+    def _format_quote(quote: Mapping[str, Any], prefix: str) -> str:
+        line = quote[f"{prefix}_line"]
         magnitude = format_handicap_magnitude(line)
         direction = "主队让" if line < 0 else "主队受让" if line > 0 else ""
         return (
-            f"{selected[f'{prefix}_home_odds']:g}/{direction}{magnitude}/"
-            f"{selected[f'{prefix}_away_odds']:g}"
+            f"{quote[f'{prefix}_home_odds']:g}/{direction}{magnitude}/"
+            f"{quote[f'{prefix}_away_odds']:g}"
         )
 
     selected_capture = str(selected.get("captured_at") or captured_at)
     timestamp = f"；快照时间={selected_capture}" if selected_capture else ""
+    company_details = "；".join(
+        f"{quote['bookmaker']} 初盘 {_format_quote(quote, 'initial')} -> "
+        f"即时 {_format_quote(quote, 'current')}"
+        for quote in analysis_quotes
+    )
+    submitted_companies = "、".join(quote["bookmaker"] for quote in analysis_quotes)
     return (
-        f"500亚盘单公司 初盘 {_format_quote('initial')} -> 即时 {_format_quote('current')}"
-        f"；盘口公司={selected['bookmaker']}；有效公司={len(valid_quotes)}{timestamp}；来源=500.com/yazhi"
+        f"500亚盘单公司 初盘 {_format_quote(selected, 'initial')} -> 即时 {_format_quote(selected, 'current')}"
+        f"；盘口公司={selected['bookmaker']}；有效公司={len(valid_quotes)}"
+        f"；提交公司={submitted_companies}；公司明细={company_details}"
+        f"{timestamp}；来源=500.com/yazhi"
     )
 
 
@@ -2355,10 +2377,42 @@ def parse_over_under_summary(summary: str, *, allow_historical: bool = False) ->
                 if suffix == "line" and abs(value * 4 - round(value * 4)) > 1e-9:
                     return {}
                 parsed[key] = value
+        raw_quotes = quote.get("quotes")
+        parsed_quotes: list[dict[str, Any]] = []
+        if raw_quotes is not None:
+            if not isinstance(raw_quotes, list) or not raw_quotes:
+                return {}
+            for raw_quote in raw_quotes:
+                if not isinstance(raw_quote, dict):
+                    return {}
+                bookmaker_name = str(raw_quote.get("bookmaker", "") or "")
+                if not _is_executable_bookmaker(bookmaker_name):
+                    return {}
+                parsed_quote = {"bookmaker": bookmaker_name}
+                for key in (
+                    "initial_line",
+                    "initial_over_odds",
+                    "initial_under_odds",
+                    "current_line",
+                    "current_over_odds",
+                    "current_under_odds",
+                ):
+                    value = raw_quote.get(key)
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        return {}
+                    value = float(value)
+                    if not 0 < value < float("inf"):
+                        return {}
+                    if key.endswith("_line") and abs(value * 4 - round(value * 4)) > 1e-9:
+                        return {}
+                    parsed_quote[key] = value
+                parsed_quotes.append(parsed_quote)
+        if not parsed_quotes:
+            parsed_quotes = [{"bookmaker": bookmaker, **parsed}]
         return {
             "source": "500", "bookmaker_id": bookmaker_id, "bookmaker": bookmaker,
             "source_url": source_url, "captured_at": captured_at, "kickoff_at": kickoff_at,
-            **parsed,
+            **parsed, "quotes": parsed_quotes,
         }
     except (KeyError, TypeError, ValueError, OverflowError):
         return {}
@@ -2418,10 +2472,20 @@ def build_over_under_summary(
         quote["bookmaker"] != "立博",
         EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"]),
     ))
-    for quote in quotes:
+    preferred_quotes = [
+        quote for bookmaker in ("Bet365", "立博")
+        for quote in quotes
+        if quote["bookmaker"] == bookmaker
+    ]
+    selected_quotes = preferred_quotes or quotes[:1]
+    for quote in selected_quotes[:1]:
         summary = json.dumps({
-            **quote, "source": "500", "source_url": source_url,
-            "captured_at": captured_at, "kickoff_at": kickoff_at,
+            **quote,
+            "quotes": selected_quotes[:2],
+            "source": "500",
+            "source_url": source_url,
+            "captured_at": captured_at,
+            "kickoff_at": kickoff_at,
         }, ensure_ascii=False)
         if parse_over_under_summary(summary, allow_historical=allow_historical):
             return summary
@@ -2920,18 +2984,27 @@ def collect_match(
     _emit_progress(
         progress_callback,
         current_step="抓取 500 页面",
-        message=f"正在抓取 500 基础页面：{match_label}",
+        message=f"正在并发抓取 500 基础页面和大小球盘口：{match_label}",
     )
     ouzhi_url = match["ouzhi_url"] if "ouzhi_url" in match.keys() and match["ouzhi_url"] else _default_ouzhi_url(match_id)
     yazhi_url = match["yazhi_url"] if "yazhi_url" in match.keys() and match["yazhi_url"] else f"https://odds.500.com/fenxi/yazhi-{match_id}.shtml"
+    source_id = re.search(r"(?:shuju|yazhi)-(\d+)\.shtml", str(match["shuju_url"] or yazhi_url))
+    over_under_url = f"https://odds.500.com/fenxi/daxiao-{source_id.group(1)}.shtml" if source_id else ""
+    page_urls = {
+        "shuju": match["shuju_url"],
+        "ouzhi": ouzhi_url,
+        "touzhu": match["touzhu_url"],
+        "yazhi": yazhi_url,
+    }
+    if over_under_url:
+        page_urls["over_under"] = over_under_url
+    over_under_errors: dict[str, str] = {}
     try:
         base_pages = fetch_html_batch(
-            {
-                "shuju": match["shuju_url"],
-                "ouzhi": ouzhi_url,
-                "touzhu": match["touzhu_url"],
-                "yazhi": yazhi_url,
-            }
+            page_urls,
+            max_workers=5,
+            optional_keys={"over_under"},
+            optional_errors=over_under_errors,
         )
     except Exception as exc:  # noqa: BLE001
         save_failed_analysis(
@@ -2943,7 +3016,14 @@ def collect_match(
     ouzhi_html = base_pages["ouzhi"]
     touzhu_html = base_pages["touzhu"]
     yazhi_html = base_pages["yazhi"]
+    over_under_html = base_pages.get("over_under", "")
     base_captured_at = datetime.now().isoformat(sep=" ", timespec="seconds")
+    over_under_captured_at = base_captured_at if over_under_html else ""
+    over_under_note = (
+        f"大小球盘口采集未完成：{over_under_errors['over_under'][:240]}"
+        if over_under_errors.get("over_under")
+        else ""
+    )
     backend = resolve_scraper_backend()
     page_cache.update({
         (url, backend): (base_pages[key], base_captured_at)
@@ -2952,24 +3032,8 @@ def collect_match(
             "touzhu": match["touzhu_url"], "yazhi": yazhi_url,
         }.items()
     })
-
-    source_id = re.search(r"(?:shuju|yazhi)-(\d+)\.shtml", str(match["shuju_url"] or yazhi_url))
-    over_under_url = f"https://odds.500.com/fenxi/daxiao-{source_id.group(1)}.shtml" if source_id else ""
-    over_under_html = ""
-    over_under_captured_at = ""
-    over_under_note = ""
-    _emit_progress(
-        progress_callback,
-        current_step="抓取大小球盘口",
-        message=f"正在抓取 500 实际大小球盘口：{match_label}",
-    )
-    try:
-        if not over_under_url:
-            raise RuntimeError("缺少有效的 500 数据页赛事编号")
-        over_under_html = fetch_html(over_under_url)
-        over_under_captured_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    except Exception as exc:  # noqa: BLE001
-        over_under_note = f"大小球盘口采集未完成：{str(exc)[:240]}"
+    if not over_under_url and not over_under_note:
+        over_under_note = "大小球盘口采集未完成：缺少有效的 500 数据页赛事编号"
 
     _emit_progress(
         progress_callback,
@@ -3918,6 +3982,14 @@ def build_sections(row: sqlite3.Row | None) -> list[dict]:
             continue
         items = []
         for field in fields:
+            if field == "asian_handicap_summary":
+                value = format_asian_handicap_quote_summary(data.get(field, ""))
+                items.append({"field": field, "label": "让球盘口变化", "value": value})
+                continue
+            if field == "over_under_summary":
+                value = format_over_under_quote_summary(data.get(field, ""))
+                items.append({"field": field, "label": "大小球盘口变化", "value": value})
+                continue
             items.append(
                 {
                     "field": field,
@@ -3938,6 +4010,75 @@ def build_sections(row: sqlite3.Row | None) -> list[dict]:
     return sections
 
 
+def format_asian_handicap_quote_summary(summary: str) -> str:
+    text = str(summary or "").strip()
+    if not text:
+        return ""
+
+    details = text.partition("公司明细=")[2]
+    if details:
+        details = re.split(r"[；;](?:快照时间|来源|有效公司|提交公司|盘口公司)=", details, maxsplit=1)[0]
+        quotes = []
+        for entry in details.split("；"):
+            bookmaker, separator, quote_text = entry.partition(" 初盘 ")
+            initial, arrow, current = quote_text.partition(" -> 即时 ")
+            if not separator or not arrow:
+                continue
+            quotes.append(
+                f"{bookmaker.strip()}：初盘 {_format_handicap_display_quote(initial)}"
+                f" → 即时 {_format_handicap_display_quote(current)}"
+            )
+        if quotes:
+            return "；".join(quotes)
+
+    match = re.search(r"初盘\s*(.+?)\s*->\s*即时\s*(.+?)(?=[；;]|$)", text)
+    if not match:
+        return re.split(r"[；;](?:快照时间|来源|有效公司|提交公司|盘口公司)=", text, maxsplit=1)[0].strip()
+    bookmaker_match = re.search(r"盘口公司=([^；;]+)", text)
+    bookmaker = bookmaker_match.group(1).strip() if bookmaker_match else ""
+    prefix = f"{bookmaker}：" if bookmaker else ""
+    return (
+        f"{prefix}初盘 {_format_handicap_display_quote(match.group(1))}"
+        f" → 即时 {_format_handicap_display_quote(match.group(2))}"
+    )
+
+
+def _format_handicap_display_quote(value: str) -> str:
+    match = re.fullmatch(
+        r"\s*([0-9.]+)\s*/\s*(.+)\s*/\s*([0-9.]+)\s*",
+        str(value or ""),
+    )
+    if not match:
+        return str(value or "").strip()
+    return (
+        f"{match.group(2).strip()}（主队水位 {float(match.group(1)):g}，"
+        f"客队水位 {float(match.group(3)):g}）"
+    )
+
+
+def format_over_under_quote_summary(summary: str) -> str:
+    parsed = parse_over_under_summary(summary, allow_historical=True)
+    if not parsed:
+        text = str(summary or "").strip()
+        return "大小球盘口报价暂不可解析" if text.startswith("{") else text
+
+    quotes = parsed.get("quotes") or [parsed]
+    return "；".join(
+        (
+            f"{quote.get('bookmaker')}：" if quote.get("bookmaker") else ""
+        )
+        + (
+            f"初盘 {float(quote['initial_line']):g} 球"
+            f"（大球水位 {float(quote['initial_over_odds']):g}，"
+            f"小球水位 {float(quote['initial_under_odds']):g}）"
+            f" → 即时 {float(quote['current_line']):g} 球"
+            f"（大球水位 {float(quote['current_over_odds']):g}，"
+            f"小球水位 {float(quote['current_under_odds']):g}）"
+        )
+        for quote in quotes
+    )
+
+
 __all__ = [
     "FIELD_GROUPS",
     "FIELD_LABELS",
@@ -3949,7 +4090,10 @@ __all__ = [
     "format_missing_required_dimensions",
     "get_collection_stats",
     "get_collection_failure_reason",
+    "get_summary_review_unavailable_reason",
     "get_collection_warning_reason",
+    "format_asian_handicap_quote_summary",
+    "format_over_under_quote_summary",
     "get_match_analysis",
     "get_collection_quality_missing_dimensions",
     "get_missing_required_dimensions",

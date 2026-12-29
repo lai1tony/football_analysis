@@ -3899,6 +3899,10 @@ def _build_review_model_prediction_prompt(collected_data: Mapping[str, Any]) -> 
         key: value for key, value in collected_data.items()
         if key != "asian_handicap_summary"
     }
+    if "over_under_summary" in outcome_data:
+        outcome_data["over_under_summary"] = collection_service.format_over_under_quote_summary(
+            str(outcome_data.get("over_under_summary", "") or "")
+        )
     return (
         "请只依据下列已采集的足球赛事数据，独立预测全场胜平负。"
         "不得引用或猜测任何未提供的数据。\n"
@@ -3912,6 +3916,16 @@ def _build_review_model_prediction_prompt(collected_data: Mapping[str, Any]) -> 
 
 
 def _build_review_model_handicap_prompt(collected_data: Mapping[str, Any]) -> str:
+    handicap_data = dict(collected_data)
+    handicap_data["asian_handicap_summary"] = (
+        collection_service.format_asian_handicap_quote_summary(
+            str(handicap_data.get("asian_handicap_summary", "") or "")
+        )
+    )
+    if "over_under_summary" in handicap_data:
+        handicap_data["over_under_summary"] = collection_service.format_over_under_quote_summary(
+            str(handicap_data.get("over_under_summary", "") or "")
+        )
     return (
         "请只依据下列已采集的足球赛事数据，独立预测全场亚洲让球盘方向。"
         "不得引用或猜测任何未提供的数据，不预测或输出胜平负结论。\n"
@@ -3921,12 +3935,12 @@ def _build_review_model_handicap_prompt(collected_data: Mapping[str, Any]) -> st
         "按主队净胜球加主队结算盘口判断：正值主队赢盘、负值客队赢盘、零值走水；"
         "四分之一盘口拆成相邻两个半球步长盘口分别结算，区分赢盘、赢半、走水、输半和输盘。"
         "例如主队让一球半，即使主队赢一球，仍是客队赢盘。\n"
-        "让球盘口和水位固定沿用所提供的单家公司报价，不得取平均或改变让与受让。"
+        "逐家公司评估所提供的初盘、即时盘口和两边水位，不得跨公司取平均或改变让与受让。"
         "理由必须说明净胜球与该盘口门槛的关系及采集依据，"
         "使用该报价的中文盘口名称，不要用小数表示让球球数。\n"
         "只输出包含以下两个字段的 JSON："
         '{"handicap_side":"home|away","reason":"简短中文让球依据"}\n'
-        f"赛事采集数据：{json.dumps(dict(collected_data), ensure_ascii=False, default=str)}"
+        f"赛事采集数据：{json.dumps(handicap_data, ensure_ascii=False, default=str)}"
     )
 
 
@@ -4093,18 +4107,29 @@ def run_review_model_prediction(
 
 
 def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> str:
+    over_under_data = dict(collected_data)
+    over_under_data["over_under_summary"] = collection_service.format_over_under_quote_summary(
+        str(over_under_data.get("over_under_summary", "") or "")
+    )
+    for field in ("media_source_links", "collected_sources", "collected_at"):
+        over_under_data.pop(field, None)
+    over_under_data["collection_quality_summary"] = "\n".join(
+        line
+        for line in str(over_under_data.get("collection_quality_summary", "") or "").splitlines()
+        if "over_under_summary:" not in line
+    )
     return (
         "请只依据下列全部已采集的足球赛事数据，独立预测全场大小球。"
         "仅计算常规时间及伤停补时两队总进球，不含加时赛和点球大战。"
         "不得引用、猜测未提供的数据或其他预测模型的结论。\n"
-        "必须使用 over_under_summary 中真实单家公司即时盘口 current_line，"
-        "结合初盘、即时盘及大小两边水位判断，不得改成固定2.5球或推测盘口。"
+        "必须使用 over_under_summary 中各家公司真实即时盘口，"
+        "逐家公司结合初盘、即时盘及大小两边水位判断，不得改成固定2.5球或推测盘口。"
         "总进球高于盘口时大球赢，低于盘口时小球赢，整数盘口相等时走水；"
         "四分之一盘口拆成相邻两个半球步长盘口分别结算，区分赢半和输半。"
         "例如2.75球拆为2.5和3球，总进球3球时大球赢半、小球输半。\n"
         "只输出包含以下两个字段的 JSON，不输出胜平负、让球方向、比分或新盘口："
         '{"over_under":"over|under","reason":"简短中文大小球依据"}\n'
-        f"赛事采集数据：{json.dumps(dict(collected_data), ensure_ascii=False, default=str)}"
+        f"赛事采集数据：{json.dumps(over_under_data, ensure_ascii=False, default=str)}"
     )
 
 

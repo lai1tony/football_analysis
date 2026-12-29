@@ -2221,6 +2221,93 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
         self.assertIn("betting_ratio_summary", fields)
         self.assertNotIn("betting_heat_summary", fields)
 
+    def test_build_sections_shows_one_structured_market_row_per_handicap_type(self) -> None:
+        summary = json.dumps(
+            {
+                "source": "500",
+                "bookmaker_id": "3",
+                "bookmaker": "Bet365",
+                "initial_line": 3.25,
+                "initial_over_odds": 0.93,
+                "initial_under_odds": 0.93,
+                "current_line": 3.5,
+                "current_over_odds": 0.91,
+                "current_under_odds": 0.80,
+                "source_url": "https://odds.500.com/fenxi/daxiao-123.shtml",
+                "captured_at": "2026-12-20 20:00:00",
+                "kickoff_at": "2026-12-20 21:00:00",
+                "quotes": [
+                    {
+                        "bookmaker": "Bet365",
+                        "initial_line": 3.25,
+                        "initial_over_odds": 0.93,
+                        "initial_under_odds": 0.93,
+                        "current_line": 3.5,
+                        "current_over_odds": 0.91,
+                        "current_under_odds": 0.80,
+                    },
+                    {
+                        "bookmaker": "立博",
+                        "initial_line": 3.0,
+                        "initial_over_odds": 0.90,
+                        "initial_under_odds": 0.98,
+                        "current_line": 3.25,
+                        "current_over_odds": 0.88,
+                        "current_under_odds": 1.00,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+
+        market = next(
+            section for section in collection_service.build_sections(
+                {
+                    "european_odds_movement_summary": "欧赔",
+                    "asian_handicap_summary": (
+                        "500亚盘单公司 初盘 0.91/主队让两球半/0.83 -> 即时 "
+                        "0.85/主队让两球半/0.83；盘口公司=立博；有效公司=7；"
+                        "提交公司=Bet365、立博；公司明细=Bet365 初盘 "
+                        "0.90/主队让两球半/0.92 -> 即时 0.88/主队让两球半/0.94；"
+                        "立博 初盘 0.91/主队让两球半/0.83 -> 即时 "
+                        "0.85/主队让两球半/0.83；快照时间=2026-12-20 20:00:00；"
+                        "来源=500.com/yazhi"
+                    ),
+                    "betting_ratio_summary": "投注比",
+                    "over_under_summary": summary,
+                }
+            )
+            if section["title"] == "维度三：市场数据"
+        )
+        items = {item["label"]: item["value"] for item in market["items"]}
+
+        self.assertIn("让球盘口变化", items)
+        self.assertIn("大小球盘口变化", items)
+        self.assertEqual(
+            sum(item["field"] == "over_under_summary" for item in market["items"]),
+            1,
+        )
+        self.assertIn("Bet365：初盘 3.25 球", items["大小球盘口变化"])
+        self.assertIn("大球水位 0.93", items["大小球盘口变化"])
+        self.assertIn("→ 即时 3.5 球", items["大小球盘口变化"])
+        self.assertIn("立博：初盘 主队让两球半", items["让球盘口变化"])
+        self.assertIn("→ 即时 主队让两球半", items["让球盘口变化"])
+        for metadata in ("快照时间", "500.com", "来源=", "有效公司"):
+            self.assertNotIn(metadata, items["让球盘口变化"])
+            self.assertNotIn(metadata, items["大小球盘口变化"])
+        self.assertNotIn(
+            "来源=",
+            collection_service.format_asian_handicap_quote_summary(
+                "无效亚盘文本；快照时间=2026-12-20 20:00:00；来源=500.com/yazhi"
+            ),
+        )
+        self.assertEqual(
+            collection_service.format_over_under_quote_summary(
+                '{"broken": true, "source_url": "https://example.test", "captured_at": "now"}'
+            ),
+            "大小球盘口报价暂不可解析",
+        )
+
     def test_build_betting_ratio_summary_uses_500_list_ratio_first(self) -> None:
         match = {
             "list_heat_win": "40",
@@ -2745,6 +2832,19 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
                 "collection_status": "failed",
                 "remarks": "采集失败：缺少采集维度：维度一：基础实力/主队 Elo/实力代理",
             },
+            {
+                **valid_required_analysis_fields(),
+                "match_id": "M5",
+                "issue": "20260429",
+                "home_team": "主队5",
+                "away_team": "客队5",
+                "collected_at": "2026-04-29 10:04:00",
+                "collection_status": "unreviewed",
+                "collection_quality_summary": (
+                    "summary_review.status=failed; missing_fields=none; reason=摘要接口不可用"
+                ),
+                "remarks": "摘要模型未复核：摘要模型复核未完成：接口暂时不可用",
+            },
         ]
 
         def _fake_predict_match(match_id: str, ensure_collected: bool = False, progress_callback=None, **kwargs):
@@ -2767,12 +2867,13 @@ class CollectionQualityTests(TemporaryDatabaseTestCase):
         ):
             result = prediction_engine.predict_issue("20260429")
 
-        self.assertEqual(result["predicted_count"], 1)
+        self.assertEqual(result["predicted_count"], 2)
         self.assertEqual(result["skipped_count"], 2)
         self.assertEqual(result["prediction_failed_count"], 1)
         self.assertEqual(result["status_level"], "warning")
         self.assertIn("异常场次", result["task_message"])
         self.assertIn("缺少采集维度", result["skipped_matches"][1]["reason"])
+        self.assertIn("M5", [item["match_id"] for item in result["results"]])
 
 
 class CollectionQualityWebTests(unittest.TestCase):
@@ -2791,6 +2892,55 @@ class CollectionQualityWebTests(unittest.TestCase):
 
         self.assertEqual(row["collection_status"], "unreviewed")
         self.assertIn("摘要模型未复核", row["collection_failure_reason"])
+
+    def test_index_lists_summary_unreviewed_matches_separately(self) -> None:
+        client = web_app_module.app.test_client()
+        row = {
+            "match_id": "M1",
+            "issue": "20260429",
+            "league": "Test League",
+            "match_no": "1",
+            "match_time": "2026-04-29 20:00:00",
+            "home_team": "Home",
+            "away_team": "Away",
+            "collected_at": "2026-04-29 10:00:00",
+            "collection_status": "unreviewed",
+            "collection_quality_summary": (
+                "summary_review.status=failed; missing_fields=none; reason=摘要接口不可用"
+            ),
+            "remarks": "摘要模型未复核：摘要模型复核未完成：摘要接口不可用",
+            "actual_result": "",
+            "actual_score": "",
+            "result_status": "",
+            "result_source_url": "",
+            "result_synced_at": "",
+        }
+        with (
+            patch.object(web_app_module, "_ensure_db_initialized"),
+            patch.object(web_app_module, "get_database_status", return_value={"read_only": False, "message": "", "level": "info"}),
+            patch.object(web_app_module, "expire_pending_manual_reviews"),
+            patch.object(web_app_module, "list_matches_by_issue", return_value=[row]),
+            patch.object(web_app_module, "list_issues", return_value=["20260429"]),
+            patch.object(web_app_module, "get_match_analysis", return_value=row),
+            patch.object(web_app_module, "list_prediction_runs", return_value=[]),
+            patch.object(web_app_module, "list_pending_manual_review_runs", return_value=[]),
+            patch.object(web_app_module, "get_canonical_prediction_run", return_value=None),
+            patch.object(web_app_module, "get_collection_stats", return_value={"total_matches": 1, "success_analyses": 0, "failed_analyses": 0, "unreviewed_analyses": 1}),
+            patch.object(web_app_module, "get_feedback_summary", return_value={}),
+            patch.object(web_app_module, "build_sections", return_value=[]),
+        ):
+            response = client.get("/?match_id=M1&issue=20260429")
+
+        html = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("本期摘要模型未复核：1 场", html)
+        self.assertIn("1. Home vs Away", html)
+        self.assertIn("摘要接口不可用", html)
+        self.assertIn("摘要未复核", html)
+        self.assertLess(
+            html.index('data-idle-text="结算历史"'),
+            html.index("本期摘要模型未复核"),
+        )
 
     def test_index_renders_collection_failure_badge(self) -> None:
         client = web_app_module.app.test_client()
@@ -2832,6 +2982,8 @@ class CollectionQualityWebTests(unittest.TestCase):
         self.assertIn("采集异常", html)
         self.assertIn("缺少采集维度", html)
         self.assertIn("采集异常场次", html)
+        self.assertIn("1. Home vs Away", html)
+        self.assertIn("缺少采集维度：维度三：市场数据/投注热度摘要", html)
 
     def test_index_labels_optional_missing_item_as_supplement_warning(self) -> None:
         client = web_app_module.app.test_client()

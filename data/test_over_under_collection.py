@@ -50,6 +50,20 @@ class OverUnderCollectionTests(unittest.TestCase):
                 self.assertEqual((quote["initial_over_odds"], quote["initial_under_odds"]), (0.93, 0.95))
                 self.assertEqual(quote["captured_at"], CAPTURE)
 
+    def test_summary_submits_bet365_and_ladbrokes_quotes(self) -> None:
+        bet365 = market_row("3", "3.5", "-3.5").replace("0.83↑", "0.88↑").replace("0.91", "0.93")
+        summary = self.summary('<table id="datatb">' + market_row() + bet365 + "</table>")
+
+        quote = cs.parse_over_under_summary(summary)
+
+        self.assertEqual(quote["bookmaker"], "Bet365")
+        self.assertEqual(
+            [item["bookmaker"] for item in quote["quotes"]],
+            ["Bet365", "立博"],
+        )
+        self.assertEqual(quote["quotes"][0]["current_line"], 3.5)
+        self.assertEqual(quote["quotes"][1]["current_line"], 2.75)
+
     def test_missing_or_invalid_bet365_falls_back_to_ladbrokes(self) -> None:
         bet365 = market_row("3", "3.5", "-3.5")
         for preferred in ("", bet365.replace("0.83↑", "--"), bet365.replace("0.91", "0")):
@@ -118,7 +132,6 @@ class OverUnderCollectionTests(unittest.TestCase):
         }
         return_values = {
             "get_match": match, "get_match_analysis": {"over_under_summary": previous_summary},
-            "fetch_html_batch": {key: "" for key in ("shuju", "ouzhi", "touzhu", "yazhi")},
             "extract_recent_forms": ("recent home", "recent away"), "extract_h2h": "h2h",
             "extract_lineup_notes": "lineup", "extract_home_away_form": "home/away",
             "extract_strength_snapshots": {"elo_home": "", "elo_away": "", "source_url": "", "source_label": "", "note": ""},
@@ -135,17 +148,26 @@ class OverUnderCollectionTests(unittest.TestCase):
                 stack.enter_context(patch.object(cs, name))
             stack.enter_context(patch.object(cs, "serialize_match", return_value=match))
             clock = stack.enter_context(patch.object(cs, "datetime", wraps=datetime))
-            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
-            kwargs = {"side_effect": fetch_result} if isinstance(fetch_result, Exception) else {"return_value": fetch_result}
-            fetch = stack.enter_context(patch.object(cs, "fetch_html", **kwargs))
+            clock.now.side_effect = [datetime.fromisoformat(CAPTURE), datetime.fromisoformat(CAPTURE), datetime(2026, 12, 26, 20, 1)]
+            def fetch_pages(urls, *, optional_errors, **_kwargs):
+                pages = {key: "" for key in urls}
+                if isinstance(fetch_result, Exception):
+                    optional_errors["over_under"] = str(fetch_result)
+                else:
+                    pages["over_under"] = fetch_result
+                return pages
+            fetch = stack.enter_context(patch.object(cs, "fetch_html_batch", side_effect=fetch_pages))
             save = stack.enter_context(patch.object(cs, "save_analysis"))
             result = cs.collect_match("1427744", fast_mode=True)
             saved = dict(save.call_args.args[0])
         return result, saved, fetch
 
-    def test_collection_stores_actual_fetch_time_and_uses_separate_optional_fetch(self) -> None:
+    def test_collection_batches_optional_quote_with_base_pages(self) -> None:
         result, saved, fetch = self.collect()
-        fetch.assert_called_once_with(SOURCE_URL)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.args[0]["over_under"], SOURCE_URL)
+        self.assertEqual(fetch.call_args.kwargs["optional_keys"], {"over_under"})
+        self.assertEqual(fetch.call_args.kwargs["max_workers"], 5)
         quote = cs.parse_over_under_summary(saved["over_under_summary"])
         self.assertEqual(quote["captured_at"], CAPTURE)
         self.assertEqual(saved["collected_at"], "2026-12-26 20:01:00")

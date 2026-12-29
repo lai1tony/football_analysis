@@ -55,9 +55,32 @@ class ReviewModelPredictionTests(unittest.TestCase):
                 "away_team",
                 "recent_form_home",
                 "recent_form_away",
-                "asian_handicap_summary",
             }
         }
+        collected["asian_handicap_summary"] = (
+            "500亚盘单公司 初盘 0.90/平手/0.95 -> 即时 0.88/平手/0.98；"
+            "盘口公司=立博；有效公司=7；提交公司=Bet365、立博；公司明细="
+            "Bet365 初盘 0.91/主队让半球/0.93 -> 即时 0.89/主队让半球/0.95；"
+            "立博 初盘 0.90/主队让半球/0.95 -> 即时 0.88/主队让半球/0.98；"
+            "快照时间=2026-12-20 10:00:00；来源=500.com/yazhi"
+        )
+        collected["over_under_summary"] = json.dumps(
+            {
+                "bookmaker": "Bet365",
+                "bookmaker_id": "3",
+                "initial_line": 2.5,
+                "initial_over_odds": 0.92,
+                "initial_under_odds": 0.96,
+                "current_line": 2.75,
+                "current_over_odds": 0.90,
+                "current_under_odds": 0.98,
+                "source": "500",
+                "source_url": "https://odds.500.com/fenxi/daxiao-123.shtml",
+                "captured_at": "2026-12-20 10:00:00",
+                "kickoff_at": "2026-12-20 20:00:00",
+            },
+            ensure_ascii=False,
+        )
         with patch(
             "prediction_engine.collection_service.collected_match_data",
             return_value=collected,
@@ -84,9 +107,22 @@ class ReviewModelPredictionTests(unittest.TestCase):
 
         mock_collected.assert_called_once_with(self.row)
         self.assertEqual(mock_request.call_count, 2)
+        outcome_prompt = mock_request.call_args_list[0].kwargs["messages"][1]["content"]
+        self.assertIn("Bet365：初盘 2.5 球", outcome_prompt)
+        self.assertNotIn("公司明细", outcome_prompt)
+        self.assertNotIn("快照时间", outcome_prompt)
+        self.assertNotIn("source_url", outcome_prompt)
         prompt = mock_request.call_args.kwargs["messages"][1]["content"]
         self.assertIn("主队近期状态", prompt)
         self.assertIn("asian_handicap_summary", prompt)
+        self.assertIn("Bet365：初盘", prompt)
+        self.assertIn("立博：初盘", prompt)
+        self.assertIn("Bet365：初盘 2.5 球", prompt)
+        self.assertIn("大球水位 0.9", prompt)
+        self.assertIn("立博：初盘 主队让半球", prompt)
+        for metadata in ("快照时间", "captured_at", "500.com", "提交公司=", "有效公司="):
+            self.assertNotIn(metadata, prompt)
+        self.assertNotIn("source_url", prompt)
         self.assertIn("按即时亚洲盘口结算后预测赢盘的一方", prompt)
         self.assertNotIn("DO_NOT_SEND", prompt)
         self.assertNotIn("algo_recommended_outcome", prompt)
@@ -169,21 +205,21 @@ class ReviewModelPredictionTests(unittest.TestCase):
                     prediction_engine.run_review_model_prediction(self.row)
         mock_request.assert_not_called()
 
-    def test_unreviewed_collection_is_blocked_with_clear_prediction_message(self) -> None:
+    def test_complete_unreviewed_collection_can_continue_to_prediction(self) -> None:
         row = {**self.row, "collected_at": "2026-12-20 10:00"}
+        expected = {"status_level": "success", "match_id": "M1"}
         with (
             patch("prediction_engine.init_db"),
             patch("prediction_engine.expire_pending_manual_reviews"),
             patch("prediction_engine.get_match_analysis", return_value=row),
-            patch(
-                "prediction_engine.get_collection_failure_reason",
-                return_value="摘要模型未复核：摘要模型未配置",
-            ),
+            patch("prediction_engine.get_collection_failure_reason", return_value=""),
+            patch("prediction_engine._predict_match_with_review_model", return_value=expected) as predict,
             patch("prediction_engine.save_prediction_run") as mock_save,
         ):
-            with self.assertRaisesRegex(RuntimeError, "摘要模型未复核，无法预测"):
-                prediction_engine.predict_match("M1")
+            result = prediction_engine.predict_match("M1")
 
+        self.assertEqual(result, expected)
+        predict.assert_called_once()
         mock_save.assert_not_called()
 
     def test_review_model_prediction_uses_collected_data_and_skips_all_other_models(self) -> None:

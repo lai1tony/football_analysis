@@ -145,7 +145,7 @@ class CollectionExecutionLatencyTests(TemporaryDatabaseTestCase):
     def test_normal_collection_does_not_repeat_failed_field_supplement(self) -> None:
         self.insert_match()
         with (
-            patch.object(cs, "fetch_html_batch", return_value={name: "<html></html>" for name in ("shuju", "ouzhi", "touzhu", "yazhi")}),
+            patch.object(cs, "fetch_html_batch", return_value={name: "<html></html>" for name in ("shuju", "ouzhi", "touzhu", "yazhi", "over_under")}) as page_fetch,
             patch.object(cs, "extract_recent_forms", return_value=("主队近6场2胜2平2负", "")),
             patch.object(cs, "extract_h2h", return_value="双方暂无交战历史"),
             patch.object(cs, "extract_strength_snapshots", return_value={"elo_home": "home rank", "elo_away": "away rank", "source_url": "", "source_label": "", "note": ""}),
@@ -165,6 +165,8 @@ class CollectionExecutionLatencyTests(TemporaryDatabaseTestCase):
             patch.object(strategy, "_anysearch_field") as anysearch,
         ):
             result = cs.collect_match("M1")
+        self.assertEqual(page_fetch.call_args.kwargs["max_workers"], 5)
+        self.assertEqual(page_fetch.call_args.kwargs["optional_keys"], {"over_under"})
         supplement.assert_called_once()
         duplicate.assert_not_called()
         search.assert_not_called()

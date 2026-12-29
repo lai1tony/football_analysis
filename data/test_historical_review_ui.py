@@ -146,6 +146,69 @@ class HistoricalReviewUITests(unittest.TestCase):
         for label in ("大小球样本", "大小球命中", "大小球命中率", "大小球走盘", "100.0%"):
             self.assertIn(label, historical_panel)
 
+    def test_history_button_follows_last_stat_and_precedes_unreviewed_notice(self):
+        body = self.page(analysis={
+            **self.analysis, "collection_status": "unreviewed",
+            "remarks": "摘要模型未复核：摘要模型复核未完成：摘要接口不可用",
+        })
+        panel = body.split("复核模型历史统计", 1)[1].split("对赛列表", 1)[0]
+        self.assertIn('data-idle-text="结算历史"', panel)
+        self.assertLess(panel.index("大小球走盘"), panel.index('data-idle-text="结算历史"'))
+        self.assertLess(panel.index('data-idle-text="结算历史"'), panel.index("本期摘要模型未复核"))
+        self.assertEqual(body.count('data-idle-text="结算历史"'), 1)
+
+    def test_healthy_sidebar_hides_empty_review_and_collection_notices(self):
+        from collection_repository import REQUIRED_ANALYSIS_FIELDS
+
+        body = self.page(analysis={
+            **{field: "ok" for field in REQUIRED_ANALYSIS_FIELDS},
+            **self.analysis, "collection_status": "success",
+            "home_away_form": "主场 7场 4胜1平2负，进10球失6球 | 客场 8场 3胜2平3负，进9球失8球",
+            "head_to_head_summary": "近3次交锋 1胜1平1负，进4球失4球",
+        })
+        panel = body.split("复核模型历史统计", 1)[1].split("对赛列表", 1)[0]
+        self.assertNotIn("本期摘要模型未复核", panel)
+        self.assertNotIn("本期采集异常", panel)
+        self.assertNotIn("本期没有未复核场次", body)
+        self.assertNotIn("本期没有采集异常场次", body)
+
+    def test_collection_error_sidebar_identifies_match_and_reason(self):
+        body = self.page(analysis={
+            **self.analysis, "collection_status": "failed",
+            "remarks": "采集失败：摘要接口超时",
+        })
+        panel = body.split("复核模型历史统计", 1)[1].split("对赛列表", 1)[0]
+        self.assertIn("本期采集异常：1 场", panel)
+        self.assertIn("1. 主队 vs 客队", panel)
+        self.assertIn("摘要接口超时", panel)
+        self.assertNotIn("本期摘要模型未复核", panel)
+
+    def test_collection_error_summary_keeps_count_without_duplicate_details(self):
+        from bs4 import BeautifulSoup
+
+        body = self.page(analysis={
+            **self.analysis, "collection_status": "failed",
+            "remarks": "采集失败：摘要接口超时",
+        })
+        soup = BeautifulSoup(body, "html.parser")
+        card = next(label.parent for label in soup.select(".summary-label") if label.get_text(strip=True) == "采集异常场次")
+        self.assertEqual(card.select_one(".summary-value").get_text(strip=True), "1")
+        self.assertIsNone(card.select_one(".source-remark-list"))
+        self.assertIn("摘要接口超时", soup.select_one(".sidebar .panel-compact").get_text())
+
+    def test_unreviewed_sidebar_identifies_match_and_reason_without_empty_messages(self):
+        body = self.page(analysis={
+            **self.analysis, "collection_status": "unreviewed",
+            "remarks": "摘要模型未复核：摘要模型复核未完成：摘要接口不可用",
+        })
+        panel = body.split("复核模型历史统计", 1)[1].split("对赛列表", 1)[0]
+        self.assertIn("本期摘要模型未复核：1 场", panel)
+        self.assertIn("1. 主队 vs 客队", panel)
+        self.assertIn("摘要接口不可用", panel)
+        self.assertNotIn("本期采集异常", panel)
+        self.assertNotIn("本期没有未复核场次", body)
+        self.assertNotIn("本期没有采集异常场次", body)
+
 
 if __name__ == "__main__":
     unittest.main()

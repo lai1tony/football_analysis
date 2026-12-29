@@ -139,6 +139,8 @@ def fetch_html_batch(
     backend: str | None = None,
     *,
     max_workers: int = 4,
+    optional_keys: set[str] | frozenset[str] = frozenset(),
+    optional_errors: dict[str, str] | None = None,
 ) -> dict[str, str]:
     items = [(key, url) for key, url in urls.items()]
     if not items:
@@ -149,7 +151,17 @@ def fetch_html_batch(
 
     selected_backend = resolve_scraper_backend(backend)
     if selected_backend != "requests" or len(items) == 1:
-        return {key: fetch_html(url, selected_backend) for key, url in items}
+        results = {}
+        for key, url in items:
+            try:
+                results[key] = fetch_html(url, selected_backend)
+            except Exception as exc:  # noqa: BLE001
+                if key not in optional_keys:
+                    raise
+                results[key] = ""
+                if optional_errors is not None:
+                    optional_errors[key] = str(exc)
+        return results
 
     results: dict[str, str] = {}
     verification_failures: dict[str, str] = {}
@@ -161,12 +173,17 @@ def fetch_html_batch(
         }
         for future in as_completed(futures):
             key = futures[future]
+            url = urls[key]
             try:
                 results[key] = _reject_verification_page(url, future.result())
             except SourceAccessVerificationError:
                 verification_failures[key] = url
             except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"{key} 页面抓取失败：{exc}") from exc
+                if key not in optional_keys:
+                    raise RuntimeError(f"{key} 页面抓取失败：{exc}") from exc
+                results[key] = ""
+                if optional_errors is not None:
+                    optional_errors[key] = str(exc)
 
     for key, url in items:
         if key not in verification_failures:
@@ -174,6 +191,11 @@ def fetch_html_batch(
         try:
             results[key] = _fetch_html_via_500_browser(url)
         except Exception as exc:  # noqa: BLE001
+            if key in optional_keys:
+                results[key] = ""
+                if optional_errors is not None:
+                    optional_errors[key] = str(exc)
+                continue
             raise RuntimeError(
                 f"{key} 页面命中安全验证且浏览器恢复失败：{exc}"
             ) from exc

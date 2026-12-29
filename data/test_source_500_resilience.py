@@ -1,5 +1,6 @@
 import os
 import tempfile
+from threading import Barrier
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +76,95 @@ class Source500ResilienceTests(unittest.TestCase):
         self.assertIn("browser recovered", result["shuju"])
         self.assertIn(urls["ouzhi"], result["ouzhi"])
         browser_fetch.assert_called_once()
+
+    def test_optional_batch_page_failure_does_not_fail_required_pages(self) -> None:
+        urls = {
+            "shuju": "https://odds.500.com/fenxi/shuju-1420570.shtml",
+            "over_under": "https://odds.500.com/fenxi/daxiao-1420570.shtml",
+        }
+        errors = {}
+
+        def _fake_requests(url: str) -> str:
+            if "daxiao-" in url:
+                raise RuntimeError("optional source unavailable")
+            return "<html><body>required data</body></html>"
+
+        with patch.object(
+            source_500_client,
+            "_fetch_html_via_isolated_requests",
+            side_effect=_fake_requests,
+        ):
+            result = source_500_client.fetch_html_batch(
+                urls,
+                backend="requests",
+                optional_keys={"over_under"},
+                optional_errors=errors,
+            )
+
+        self.assertIn("required data", result["shuju"])
+        self.assertEqual(result["over_under"], "")
+        self.assertEqual(errors, {"over_under": "optional source unavailable"})
+
+    def test_optional_page_is_fetched_in_parallel_with_required_pages(self) -> None:
+        urls = {
+            "shuju": "https://odds.500.com/fenxi/shuju-1420570.shtml",
+            "over_under": "https://odds.500.com/fenxi/daxiao-1420570.shtml",
+        }
+        barrier = Barrier(2)
+
+        def _fake_requests(url: str) -> str:
+            barrier.wait(timeout=2)
+            return f"<html><body>{url}</body></html>"
+
+        with patch.object(
+            source_500_client,
+            "_fetch_html_via_isolated_requests",
+            side_effect=_fake_requests,
+        ):
+            result = source_500_client.fetch_html_batch(
+                urls,
+                backend="requests",
+                max_workers=2,
+                optional_keys={"over_under"},
+            )
+
+        self.assertIn(urls["shuju"], result["shuju"])
+        self.assertIn(urls["over_under"], result["over_under"])
+
+    def test_optional_challenged_page_failure_does_not_fail_batch(self) -> None:
+        urls = {
+            "shuju": "https://odds.500.com/fenxi/shuju-1420570.shtml",
+            "over_under": "https://odds.500.com/fenxi/daxiao-1420570.shtml",
+        }
+        errors = {}
+
+        def _fake_requests(url: str) -> str:
+            if "daxiao-" in url:
+                return REQUEST_CHALLENGE_HTML
+            return "<html><body>required data</body></html>"
+
+        with (
+            patch.object(
+                source_500_client,
+                "_fetch_html_via_isolated_requests",
+                side_effect=_fake_requests,
+            ),
+            patch.object(
+                source_500_client,
+                "_fetch_html_via_500_browser",
+                side_effect=RuntimeError("browser recovery failed"),
+            ),
+        ):
+            result = source_500_client.fetch_html_batch(
+                urls,
+                backend="requests",
+                optional_keys={"over_under"},
+                optional_errors=errors,
+            )
+
+        self.assertIn("required data", result["shuju"])
+        self.assertEqual(result["over_under"], "")
+        self.assertEqual(errors, {"over_under": "browser recovery failed"})
 
     def test_playwright_waits_for_security_verification_to_finish(self) -> None:
         actual_html = "<html><head><title>Match</title></head><body>完整数据</body></html>"
@@ -278,7 +368,7 @@ class Source500ResilienceTests(unittest.TestCase):
             "recent_form_home": "",
             "recent_form_away": "",
             "home_away_form": "",
-            "head_to_head_summary": "交锋页面加载失败",
+            "head_to_head_summary": "",
             "injury_or_lineup_notes": "",
             "european_odds_movement_summary": "",
             "asian_handicap_summary": "",

@@ -55,6 +55,9 @@ class HandicapQuoteSourceTests(unittest.TestCase):
         ]
         summary = self._summary(quotes)
         self.assertIn("盘口公司=立博", summary)
+        self.assertIn("提交公司=Bet365、立博", summary)
+        self.assertIn("公司明细=Bet365", summary)
+        self.assertNotIn("公司明细=威廉希尔", summary)
         parsed = extract_asian_handicap(summary)
         self.assertEqual(parsed["initial_line"], -0.5)
         self.assertEqual(parsed["current_line"], -0.75)

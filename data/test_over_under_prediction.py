@@ -13,6 +13,26 @@ def match_data() -> dict:
         "source": "500", "bookmaker_id": "2", "bookmaker": "立博",
         "initial_line": 2.5, "initial_over_odds": 0.92, "initial_under_odds": 0.96,
         "current_line": 2.75, "current_over_odds": 0.90, "current_under_odds": 0.98,
+        "quotes": [
+            {
+                "bookmaker": "Bet365",
+                "initial_line": 2.5,
+                "initial_over_odds": 0.92,
+                "initial_under_odds": 0.96,
+                "current_line": 2.75,
+                "current_over_odds": 0.90,
+                "current_under_odds": 0.98,
+            },
+            {
+                "bookmaker": "立博",
+                "initial_line": 2.5,
+                "initial_over_odds": 0.91,
+                "initial_under_odds": 0.97,
+                "current_line": 2.75,
+                "current_over_odds": 0.89,
+                "current_under_odds": 0.99,
+            },
+        ],
         "captured_at": "2026-12-26 10:00:00", "kickoff_at": "2026-12-26 20:00:00",
         "source_url": "https://odds.500.com/fenxi/daxiao-123.shtml",
     }
@@ -52,6 +72,11 @@ class OverUnderPredictionTests(unittest.TestCase):
         prompt = request.call_args.kwargs["messages"][1]["content"]
         for value in ("主队近期6场进12球", "客队近期6场进8球", "真实采集热度", "真实质量说明", "2.75"):
             self.assertIn(value, prompt)
+        self.assertIn("Bet365：初盘 2.5 球", prompt)
+        self.assertIn("立博：初盘 2.5 球", prompt)
+        self.assertIn("大球水位 0.9", prompt)
+        for metadata in ("source_url", "captured_at", "media_source_links", "collected_sources"):
+            self.assertNotIn(metadata, prompt)
         for field in ("actual_score", "actual_result", "predicted_score", "recommended_outcome", "handicap_recommended_side"):
             self.assertNotIn(field, prompt)
 

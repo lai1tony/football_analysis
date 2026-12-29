@@ -11,7 +11,13 @@ from collection_repository import (
     get_database_status,
     list_odds_snapshots_for_match,
 )
-from collection_service import _is_pre_match_capture, _normalized_kickoff_at, build_asian_handicap_summary_from_snapshots, has_parseable_asian_handicap_summary
+from collection_service import (
+    _is_pre_match_capture,
+    _normalized_kickoff_at,
+    build_asian_handicap_summary_from_snapshots,
+    get_summary_review_unavailable_reason,
+    has_parseable_asian_handicap_summary,
+)
 from collector_store import (
     add_selectable_matches,
     build_sections,
@@ -62,7 +68,7 @@ from asian_handicap_math import settlement_state
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261228-05"
+APP_VERSION = "Ver20261229-07"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 
@@ -176,7 +182,12 @@ def _decorate_collection_row(row):
     if status == "success" and failure_reason:
         status = "unreviewed" if failure_reason.startswith("摘要模型未复核：") else "failed"
     data["collection_status"] = status
-    data["collection_failure_reason"] = failure_reason if status in {"failed", "unreviewed"} else ""
+    if status == "failed":
+        data["collection_failure_reason"] = failure_reason
+    elif status == "unreviewed":
+        data["collection_failure_reason"] = get_summary_review_unavailable_reason(data)
+    else:
+        data["collection_failure_reason"] = ""
     data["collection_warning_reason"] = (
         get_collection_warning_reason(data) if status == "success" else ""
     )
@@ -708,6 +719,22 @@ def index():
         for match in matches
         if match["collection_status"] == "failed"
     )
+    collection_issue_matches = [
+        {
+            "label": f"{match.get('match_no', '')}. {match.get('home_team', '')} vs {match.get('away_team', '')}",
+            "reason": match.get("collection_failure_reason", ""),
+        }
+        for match in matches
+        if match["collection_status"] == "failed"
+    ]
+    review_model_unreviewed_matches = [
+        {
+            "label": f"{match.get('match_no', '')}. {match.get('home_team', '')} vs {match.get('away_team', '')}",
+            "reason": match.get("collection_failure_reason", ""),
+        }
+        for match in matches
+        if match["collection_status"] == "unreviewed"
+    ]
     review_model_feedback_summary = get_feedback_summary(
         issues=_historical_issues_before(selected_issue),
         current_strategy_only=False,
@@ -736,7 +763,9 @@ def index():
         available_match_ids=available_match_ids,
         issues=issues,
         stats=stats,
+        collection_issue_matches=collection_issue_matches,
         review_model_feedback_summary=review_model_feedback_summary,
+        review_model_unreviewed_matches=review_model_unreviewed_matches,
         prediction_result_summary=prediction_result_summary,
         db_status=db_status,
         status_message=status_message,

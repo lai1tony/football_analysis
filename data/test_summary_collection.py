@@ -114,8 +114,15 @@ class SummaryCollectionTests(unittest.TestCase):
         stack.enter_context(patch("collection_service.list_odds_snapshots_for_match", return_value=[]))
         stack.enter_context(patch("collection_service.fetch_html", return_value="rendered yazhi page"))
         stack.enter_context(patch("collection_service.get_match_analysis", return_value=None))
-        stack.enter_context(patch("collection_service.apply_unified_collection_strategy"))
-        stack.enter_context(patch("collection_service._supplement_missing_dimensions", side_effect=supplement))
+        def apply_strategy(match, analysis, *, missing_fields=None, **_kwargs):
+            if missing_fields is not None:
+                supplement(match, analysis, [
+                    f"{title}/{label}"
+                    for title, field, label in collection_service.required_dimension_fields()
+                    if field in missing_fields
+                ])
+
+        stack.enter_context(patch("collection_service.apply_unified_collection_strategy", side_effect=apply_strategy))
         stack.enter_context(
             patch(
                 "collection_service.request_openai_compatible_chat",
@@ -445,7 +452,7 @@ class SummaryCollectionTests(unittest.TestCase):
         self.assertEqual(save_analysis.call_args.args[0]["recent_form_home"], "外部来源补采后的主队近期状态")
         self.assertEqual(save_snapshot.call_args.args[0]["recent_form_home"], "外部来源补采后的主队近期状态")
 
-    def test_unconfigured_summary_model_marks_data_unreviewed_and_blocks_prediction(self) -> None:
+    def test_unconfigured_summary_model_marks_complete_data_unreviewed_without_blocking_prediction(self) -> None:
         result, _save_analysis, _save_snapshot = self._collect_with_summary_responses(
             [],
             lambda *_args: None,
@@ -457,7 +464,8 @@ class SummaryCollectionTests(unittest.TestCase):
         self.assertEqual(result["status_level"], "warning")
         self.assertIn("摘要模型未复核", result["status_message"])
         self.assertTrue(str(result["remarks"]).startswith("摘要模型未复核：摘要模型复核未完成："))
-        self.assertIn("摘要模型未配置", collection_service.get_collection_failure_reason(result))
+        self.assertEqual(collection_service.get_collection_failure_reason(result), "")
+        self.assertIn("摘要模型未配置", collection_service.get_summary_review_unavailable_reason(result))
 
     def test_rerun_summary_review_repairs_missing_prematch_fields_from_500_html(self) -> None:
         kickoff = "2099-12-20 20:00:00"
@@ -662,7 +670,8 @@ class SummaryCollectionTests(unittest.TestCase):
 
         self.assertEqual(result["collection_status"], "unreviewed")
         self.assertEqual(result["recent_form_home"], "主队近期状态")
-        self.assertIn("摘要模型未复核", collection_service.get_collection_failure_reason(result))
+        self.assertEqual(collection_service.get_collection_failure_reason(result), "")
+        self.assertIn("摘要模型未复核", collection_service.get_summary_review_unavailable_reason(result))
         self.assertIn("接口暂时不可用", result["remarks"])
         self.assertEqual(save_analysis.call_args.args[0]["recent_form_home"], "主队近期状态")
 
@@ -750,7 +759,8 @@ class SummaryCollectionTests(unittest.TestCase):
         self.assertEqual(result["collection_status"], "unreviewed")
         self.assertEqual(result["recent_form_away"], "外部来源补采的客队近期状态")
         self.assertIn("摘要模型未复核", result["status_message"])
-        self.assertIn("摘要模型未复核", collection_service.get_collection_failure_reason(result))
+        self.assertEqual(collection_service.get_collection_failure_reason(result), "")
+        self.assertIn("摘要模型未复核", collection_service.get_summary_review_unavailable_reason(result))
         mock_review.assert_called_once_with(match, result)
         self.assertEqual(save_analysis.call_args.args[0]["recent_form_away"], "外部来源补采的客队近期状态")
         self.assertEqual(save_snapshot.call_args.args[0]["recent_form_away"], "外部来源补采的客队近期状态")
