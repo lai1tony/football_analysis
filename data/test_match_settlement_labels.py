@@ -33,7 +33,7 @@ class MatchSettlementLabelTests(unittest.TestCase):
             "get_match_analysis": None,
             "list_prediction_runs": [{**canonical, "run_id": 20, "recommended_outcome": "away"}] if audit_run else [],
             "get_canonical_prediction_run": canonical, "get_feedback_log": feedback,
-            "list_pending_manual_review_runs": [], "get_collection_stats": {},
+            "get_collection_stats": {},
             "get_feedback_summary": {}, "build_sections": [],
         }
         with ExitStack() as stack:

@@ -2418,60 +2418,6 @@ def list_backtest_rows(
     return _run_read(_operation)
 
 
-def list_pending_manual_review_runs(
-    issue: str | None = None,
-    *,
-    limit: int | None = 20,
-) -> list[sqlite3.Row]:
-    def _operation(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-        query = """
-            SELECT
-                p.run_id,
-                p.match_id,
-                p.issue,
-                p.created_at,
-                p.recommendation,
-                p.recommended_outcome,
-                p.suggested_stake_pct,
-                p.effective_recommendation,
-                p.effective_stake_pct,
-                p.effective_action_source,
-                p.arbiter_review_status,
-                p.arbiter_review_decision,
-                p.arbiter_review_target_action,
-                p.arbiter_review_reason,
-                p.manual_review_status,
-                p.manual_review_reason,
-                p.manual_review_requested_at,
-                p.manual_review_notes,
-                m.match_time,
-                m.home_team,
-                m.away_team,
-                m.league
-            FROM prediction_runs p
-            JOIN matches m ON m.match_id = p.match_id
-            WHERE (
-                p.manual_review_status = 'pending'
-                OR p.effective_action_source IN ('expert_llm', 'expert_llm_failed')
-            )
-        """
-        params: list[Any] = []
-        if issue:
-            query += " AND p.issue = ?"
-            params.append(str(issue))
-        query += """
-            ORDER BY
-                CASE WHEN p.manual_review_status = 'pending' THEN 0 ELSE 1 END,
-                p.run_id DESC
-        """
-        if limit is not None:
-            query += " LIMIT ?"
-            params.append(int(limit))
-        return conn.execute(query, tuple(params)).fetchall()
-
-    return _run_read(_operation)
-
-
 def save_feedback_log(feedback: dict) -> int:
     def _operation(conn: sqlite3.Connection) -> int:
         # Drop stale feedback rows that point at the same match but a different

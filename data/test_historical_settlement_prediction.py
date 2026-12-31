@@ -22,10 +22,14 @@ class HistoricalSettlementPredictionTests(backtest.TemporaryDatabaseTestCase):
         self.result_entries = [{
             "match_id": "M1", "actual_result": "home", "actual_score": "2-0",
             "result_source_url": "https://example.com/result",
+            "result_status": "settled", "result_synced_at": "2026-04-29 22:00:00",
         }]
+        collection_repository.upsert_match_results([{
+            **self.result_entries[0], "actual_result": "", "actual_score": "", "result_status": "",
+        }])
         for item in (
             patch.object(prediction_engine, "fetch_issue_results", return_value=self.result_entries),
-            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=None),
+            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=self.result_entries[0]),
             patch.object(prediction_engine, "get_collection_failure_reason", return_value=""),
             patch("config_service.urllib.request.urlopen", side_effect=AssertionError("Unexpected network request")),
         ):
@@ -100,18 +104,136 @@ class HistoricalSettlementPredictionTests(backtest.TemporaryDatabaseTestCase):
 
     def test_missing_finished_result_does_not_predict(self) -> None:
         with (
-            patch.object(prediction_engine, "fetch_issue_results", return_value=[]),
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=None) as fetch_match,
             patch.object(prediction_engine, "predict_match") as predict,
         ):
             result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_called_once()
         predict.assert_not_called()
         self.assertEqual(result["settled_count"], 0)
         self.assertEqual(result["skipped_count"], 1)
 
     def test_default_settlement_keeps_the_existing_prediction_without_predicting(self) -> None:
-        with patch.object(prediction_engine, "predict_match") as predict:
+        with (
+            patch.object(prediction_engine, "fetch_issue_results", return_value=self.result_entries) as fetch_issue,
+            patch.object(prediction_engine, "predict_match") as predict,
+        ):
             result = prediction_engine.settle_issue_results(self.issue)
+        fetch_issue.assert_called_once_with(self.issue)
         predict.assert_not_called()
         self.assertEqual(result["settled_count"], 1)
         self.assertEqual(self.feedback_count(), 1)
         self.assertEqual(collection_repository.get_feedback_log(self.old_run_id)["hit_recommendation"], 0)
+
+    def test_refresh_reuses_complete_result_without_fetching(self) -> None:
+        collection_repository.upsert_match_results(self.result_entries)
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row") as fetch_match,
+            patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=self.new_prediction) as model,
+        ):
+            result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_not_called()
+        model.assert_called_once()
+        self.assertEqual(result["settled_count"], 1)
+        self.assertEqual(collection_repository.get_match("M1")["actual_score"], "2-0")
+
+    def test_refresh_fetches_only_the_match_missing_a_result(self) -> None:
+        collection_repository.upsert_match_results(self.result_entries)
+        self.insert_match("M2", issue=self.issue, match_no="2")
+        missing_result = {**self.result_entries[0], "match_id": "M2"}
+
+        def model(data, *, created_at, progress_callback=None):
+            payload = self.prediction_payload(data["match_id"], issue=self.issue, created_at=created_at)
+            return {"run_id": collection_repository.save_prediction_run(payload)}
+
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=missing_result) as fetch_match,
+            patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=model) as predicted,
+        ):
+            result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_called_once()
+        self.assertEqual(fetch_match.call_args.args[0]["match_id"], "M2")
+        self.assertEqual(predicted.call_count, 2)
+        self.assertEqual(result["settled_count"], 2)
+        self.assertEqual(collection_repository.get_match("M2")["actual_score"], "2-0")
+
+    def test_refresh_fetches_a_missing_score_or_outcome_once(self) -> None:
+        for field in ("actual_score", "actual_result"):
+            with self.subTest(field=field):
+                collection_repository.upsert_match_results([{**self.result_entries[0], field: ""}])
+                with (
+                    patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+                    patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=self.result_entries[0]) as fetch_match,
+                    patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=self.new_prediction),
+                ):
+                    result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+                fetch_issue.assert_not_called()
+                fetch_match.assert_called_once()
+                self.assertEqual(result["settled_count"], 1)
+
+    def test_refresh_preserves_complete_manual_result_without_fetching(self) -> None:
+        collection_repository.upsert_match_results([{**self.result_entries[0], "result_status": "manual_override"}])
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row") as fetch_match,
+            patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=self.new_prediction),
+        ):
+            result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_not_called()
+        self.assertEqual(result["settled_count"], 1)
+        self.assertEqual(collection_repository.get_match("M1")["result_status"], "manual_override")
+
+    def test_refresh_fetches_missing_manual_score_once(self) -> None:
+        collection_repository.upsert_match_results([{
+            **self.result_entries[0], "actual_score": "", "result_status": "manual_override",
+        }])
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=self.result_entries[0]) as fetch_match,
+            patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=self.new_prediction),
+        ):
+            result = prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_called_once()
+        self.assertEqual(result["settled_count"], 1)
+        self.assertEqual(collection_repository.get_match("M1")["actual_score"], "2-0")
+
+    def test_refresh_keeps_manual_outcome_when_fetched_result_conflicts(self) -> None:
+        collection_repository.upsert_match_results([{
+            **self.result_entries[0], "actual_score": "", "result_status": "manual_override",
+        }])
+        conflicting = {**self.result_entries[0], "actual_result": "away", "actual_score": "0-2"}
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=conflicting) as fetch_match,
+            patch.object(prediction_engine, "predict_match", return_value={"run_id": self.old_run_id}),
+            patch.object(prediction_engine, "record_feedback") as recorded,
+        ):
+            prediction_engine.settle_issue_results(self.issue, refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_called_once()
+        self.assertEqual(recorded.call_args.kwargs["actual_result"], "home")
+        self.assertEqual(recorded.call_args.kwargs["actual_score"], "")
+        self.assertEqual(collection_repository.get_match("M1")["result_status"], "manual_override")
+
+    def test_refresh_does_not_fetch_or_predict_unselected_matches(self) -> None:
+        collection_repository.upsert_match_results(self.result_entries)
+        self.insert_match("M2", issue=self.issue, match_no="2")
+        with (
+            patch.object(prediction_engine, "fetch_issue_results") as fetch_issue,
+            patch.object(prediction_engine, "_fallback_result_from_match_row") as fetch_match,
+            patch.object(prediction_engine, "_predict_match_with_review_model", side_effect=self.new_prediction) as model,
+        ):
+            result = prediction_engine.settle_issue_results(self.issue, match_ids=["M1"], refresh_prediction=True)
+        fetch_issue.assert_not_called()
+        fetch_match.assert_not_called()
+        model.assert_called_once()
+        self.assertEqual(result["settled_count"], 1)
+        self.assertEqual(collection_repository.get_match("M2")["actual_result"], "")

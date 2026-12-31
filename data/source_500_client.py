@@ -481,7 +481,14 @@ def _normalize_live_match_time(value: str) -> str:
     if re.search(r"\d{4}-\d{1,2}-\d{1,2}", text):
         return text
     if re.search(r"^\d{1,2}-\d{1,2}\b", text):
-        return f"{datetime.now().year}-{text}"
+        now = datetime.now()
+        month = int(text.split("-", 1)[0])
+        year = now.year
+        if now.month - month > 6:
+            year += 1
+        elif month - now.month > 6:
+            year -= 1
+        return f"{year}-{text}"
     return text
 
 

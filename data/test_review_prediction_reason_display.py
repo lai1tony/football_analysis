@@ -32,7 +32,7 @@ class ReviewPredictionReasonDisplayTests(unittest.TestCase):
             "canonical_prediction": None,
             "canonical_feedback": None,
             "prediction_runs": [prediction],
-            "matches": [], "sections": [], "pending_manual_reviews": [],
+            "matches": [], "sections": [],
             "selected_match_id": "M1", "selected_issue": "20261224",
             "available_match_ids": [], "issues": [], "stats": {},
             "review_model_feedback_summary": {}, "prediction_result_summary": {},

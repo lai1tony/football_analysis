@@ -27,10 +27,17 @@ class HistoricalSettlementPerformanceTests(backtest.TemporaryDatabaseTestCase):
             self.result_entries.append({
                 "match_id": match_id, "actual_result": "home", "actual_score": "2-0",
                 "result_source_url": "https://example.com/result",
+                "result_status": "settled", "result_synced_at": "2026-04-29 22:00:00",
             })
+        collection_repository.upsert_match_results([
+            {**entry, "actual_result": "", "actual_score": "", "result_status": ""}
+            for entry in self.result_entries
+        ])
         for item in (
             patch.object(prediction_engine, "fetch_issue_results", return_value=self.result_entries),
-            patch.object(prediction_engine, "_fallback_result_from_match_row", return_value=None),
+            patch.object(prediction_engine, "_fallback_result_from_match_row", side_effect=lambda row: next(
+                entry for entry in self.result_entries if entry["match_id"] == row["match_id"]
+            )),
             patch.object(prediction_engine, "get_collection_failure_reason", return_value=""),
             patch("config_service.urllib.request.urlopen", side_effect=AssertionError("Unexpected network request")),
         ):

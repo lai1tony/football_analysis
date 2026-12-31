@@ -956,6 +956,21 @@ a:hover {
   color: #b91c1c;
 }
 
+.prediction-result-topbar .prediction-result-wdl > span,
+.prediction-result-topbar .prediction-result-wdl > strong {
+  color: #166534;
+}
+
+.prediction-result-topbar .prediction-result-handicap > span,
+.prediction-result-topbar .prediction-result-handicap > strong {
+  color: #1d4ed8;
+}
+
+.prediction-result-topbar .prediction-result-over-under > span,
+.prediction-result-topbar .prediction-result-over-under > strong {
+  color: #7e22ce;
+}
+
 .collection-status-bar {
   display: flex;
   align-items: center;
@@ -1231,6 +1246,44 @@ a:hover {
 .summary-card-accent {
   background: linear-gradient(135deg, rgba(124, 58, 237, 0.10), rgba(14, 165, 233, 0.12));
   border-color: rgba(124, 58, 237, 0.18);
+}
+
+.summary-card-settlement {
+  grid-column: span 2;
+}
+
+.summary-card-settlement.has-unsettled {
+  border-color: rgba(239, 68, 68, 0.3);
+  background: #fff7f7;
+}
+
+.summary-card-settlement.has-unsettled::before {
+  background: linear-gradient(90deg, #ef4444, #f97316);
+}
+
+.unsettled-match-list {
+  max-height: 112px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.unsettled-match-list li {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+}
+
+.unsettled-match-list a {
+  color: #0f172a;
+  font-weight: 700;
+}
+
+.unsettled-match-list span {
+  color: #b91c1c;
 }
 
 .summary-label {
@@ -2595,6 +2648,10 @@ a:hover {
 
   .summary-grid {
     grid-template-columns: 1fr;
+  }
+
+  .summary-card-settlement {
+    grid-column: 1 / -1;
   }
 
   .feedback-action-grid {

@@ -3197,16 +3197,17 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
         collection_repository.update_prediction_run_fields(
             run_id,
             {
-                "manual_review_status": "pending",
+                "manual_review_status": "resolved",
                 "manual_review_reason": "二级仲裁要求人工复核",
                 "manual_review_requested_at": "2026-04-29 19:00:00",
-                "effective_recommendation": "",
+                "manual_review_resolved_at": "2026-04-29 19:30:00",
+                "manual_review_notes": "人工改为放弃执行",
+                "effective_recommendation": "观望",
                 "effective_stake_pct": 0.0,
-                "effective_action_source": "",
+                "effective_action_source": "manual_review",
             },
         )
 
-        result = prediction_engine.resolve_manual_review(run_id, "观望", "人工改为放弃执行")
         updated_run = collection_repository.get_prediction_run(run_id)
         prediction_engine.record_feedback(
             run_id,
@@ -3218,7 +3219,7 @@ class FeedbackBacktestTests(TemporaryDatabaseTestCase):
         feedback_row = collection_repository.get_feedback_log(run_id)
         backtest_summary = prediction_engine.summarize_backtest()
 
-        self.assertEqual(result["manual_review_status"], "resolved")
+        self.assertEqual(str(updated_run["manual_review_status"]), "resolved")
         self.assertEqual(str(updated_run["effective_recommendation"]), "观望")
         self.assertEqual(float(updated_run["effective_stake_pct"]), 0.0)
         self.assertEqual(str(updated_run["effective_action_source"]), "manual_review")
@@ -3273,6 +3274,7 @@ class ManualReviewWebTests(TemporaryDatabaseTestCase):
             },
         )
 
+        original_run = dict(collection_repository.get_prediction_run(run_id))
         client = web_app_module.app.test_client()
         response = client.post(
             f"/manual-review/{run_id}/resolve",
@@ -3285,11 +3287,8 @@ class ManualReviewWebTests(TemporaryDatabaseTestCase):
         )
 
         updated_run = collection_repository.get_prediction_run(run_id)
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(str(updated_run["manual_review_status"]), "resolved")
-        self.assertEqual(str(updated_run["effective_recommendation"]), "轻仓")
-        self.assertEqual(str(updated_run["effective_action_source"]), "manual_review")
-        self.assertEqual(str(updated_run["manual_review_notes"]), "人工确认轻仓")
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(dict(updated_run), original_run)
 
 
 class WebSettlementTests(unittest.TestCase):
@@ -3460,12 +3459,10 @@ class WebSettlementTests(unittest.TestCase):
         with (
             patch.object(web_app_module, "_ensure_db_initialized"),
             patch.object(web_app_module, "get_database_status", return_value={"read_only": False, "message": "", "level": "info"}),
-            patch.object(web_app_module, "expire_pending_manual_reviews"),
             patch.object(web_app_module, "list_matches_by_issue", return_value=[current_row]),
             patch.object(web_app_module, "list_issues", return_value=["20260429"]),
             patch.object(web_app_module, "get_match_analysis", return_value=current_row),
             patch.object(web_app_module, "list_prediction_runs", return_value=[]),
-            patch.object(web_app_module, "list_pending_manual_review_runs", return_value=[]),
             patch.object(web_app_module, "get_canonical_prediction_run", return_value=None),
             patch.object(web_app_module, "get_collection_stats", return_value={"total_matches": 1, "success_analyses": 1, "failed_analyses": 0}),
             patch.object(
@@ -3548,41 +3545,13 @@ class WebSettlementTests(unittest.TestCase):
             "result_source_url": "",
             "result_synced_at": "",
         }
-        pending_rows = [
-            {
-                "run_id": 91,
-                "match_id": "M9",
-                "issue": "20260429",
-                "created_at": "2026-04-29 18:00:00",
-                "recommendation": "轻仓",
-                "recommended_outcome": "home",
-                "suggested_stake_pct": 1.2,
-                "effective_recommendation": "",
-                "effective_stake_pct": 0.0,
-                "effective_action_source": "",
-                "arbiter_review_status": "completed",
-                "arbiter_review_decision": "manual_review",
-                "arbiter_review_target_action": "轻仓",
-                "arbiter_review_reason": "模型分歧较大",
-                "manual_review_status": "pending",
-                "manual_review_reason": "模型分歧较大",
-                "manual_review_requested_at": "2026-04-29 19:00:00",
-                "manual_review_notes": "",
-                "match_time": "2026-04-29 20:00:00",
-                "home_team": "Home",
-                "away_team": "Away",
-                "league": "Test League",
-            }
-        ]
         with (
             patch.object(web_app_module, "_ensure_db_initialized"),
             patch.object(web_app_module, "get_database_status", return_value={"read_only": False, "message": "", "level": "info"}),
-            patch.object(web_app_module, "expire_pending_manual_reviews"),
             patch.object(web_app_module, "list_matches_by_issue", return_value=[current_row]),
             patch.object(web_app_module, "list_issues", return_value=["20260429"]),
             patch.object(web_app_module, "get_match_analysis", return_value=current_row),
             patch.object(web_app_module, "list_prediction_runs", return_value=[]),
-            patch.object(web_app_module, "list_pending_manual_review_runs", return_value=pending_rows),
             patch.object(web_app_module, "get_canonical_prediction_run", return_value=None),
             patch.object(web_app_module, "get_collection_stats", return_value={"total_matches": 1, "success_analyses": 1, "failed_analyses": 0}),
             patch.object(web_app_module, "get_feedback_summary", return_value={"total_predictions": 0, "hit_predictions": 0, "miss_predictions": 0, "hit_rate": 0.0, "total_roi": 0.0, "avg_roi": 0.0}),
@@ -3592,10 +3561,11 @@ class WebSettlementTests(unittest.TestCase):
 
         html = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 200)
-        self.assertIn("专家复核记录", html)
-        self.assertIn("历史 pending 记录仍可手工处理", html)
-        self.assertIn("/manual-review/91/resolve", html)
-        self.assertIn("提交人工处理", html)
+        self.assertIn("复核模型独立预测", html)
+        self.assertNotIn("专家复核记录", html)
+        self.assertNotIn("历史 pending 记录仍可手工处理", html)
+        self.assertNotIn("/manual-review/", html)
+        self.assertNotIn("提交人工处理", html)
 
     def test_settle_single_route_returns_async_payload(self) -> None:
         client = web_app_module.app.test_client()

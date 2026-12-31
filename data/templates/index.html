@@ -426,50 +426,50 @@
             </div>
           </div>
           <div class="prediction-result-rates">
-            <div class="prediction-result-rate prediction-result-rate-main">
+            <div class="prediction-result-rate prediction-result-rate-main prediction-result-wdl">
               <span>胜平负命中率</span>
               <strong>{{ '%.1f'|format(prediction_result_summary.get('review_model_wdl_hit_rate', 0) * 100) }}%</strong>
             </div>
-            <div class="prediction-result-rate prediction-result-rate-handicap">
+            <div class="prediction-result-rate prediction-result-rate-handicap prediction-result-handicap">
               <span>让球盘命中率</span>
               <strong>{{ '%.1f'|format(prediction_result_summary.get('review_model_handicap_hit_rate', 0) * 100) }}%</strong>
             </div>
-            <div class="prediction-result-rate">
+            <div class="prediction-result-rate prediction-result-over-under">
               <span>大小球命中率</span>
               <strong>{{ '%.1f'|format(prediction_result_summary.get('review_model_over_under_hit_rate', 0) * 100) }}%</strong>
             </div>
           </div>
         </div>
         <div class="prediction-result-grid">
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-wdl">
             <span>胜平负预测场次</span>
             <strong>{{ prediction_result_summary.get('review_model_matches', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat prediction-result-stat-hit">
+          <div class="prediction-result-stat prediction-result-stat-hit prediction-result-wdl">
             <span>胜平负命中</span>
             <strong>{{ prediction_result_summary.get('review_model_wdl_hits', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-handicap">
             <span>让球预测样本</span>
             <strong>{{ prediction_result_summary.get('review_model_handicap_samples', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-handicap">
             <span>让球命中</span>
             <strong>{{ prediction_result_summary.get('review_model_handicap_hits', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-handicap">
             <span>让球走盘</span>
             <strong>{{ prediction_result_summary.get('review_model_handicap_pushes', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-over-under">
             <span>大小球预测样本</span>
             <strong>{{ prediction_result_summary.get('review_model_over_under_samples', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat prediction-result-stat-hit">
+          <div class="prediction-result-stat prediction-result-stat-hit prediction-result-over-under">
             <span>大小球命中</span>
             <strong>{{ prediction_result_summary.get('review_model_over_under_hits', 0) }}</strong>
           </div>
-          <div class="prediction-result-stat">
+          <div class="prediction-result-stat prediction-result-over-under">
             <span>大小球走盘</span>
             <strong>{{ prediction_result_summary.get('review_model_over_under_pushes', 0) }}</strong>
           </div>
@@ -602,6 +602,23 @@
         <div class="summary-card summary-card-accent">
           <div class="summary-label">最近预测</div>
           <div class="summary-value">{{ latest_prediction['created_at'] if latest_prediction else '-' }}</div>
+        </div>
+        <div id="unsettled-matches" class="summary-card summary-card-settlement{% if unsettled_matches %} has-unsettled{% endif %}">
+          <div class="summary-label">本期未结算赛事 · {{ unsettled_matches|length }} 场</div>
+          {% if unsettled_matches %}
+          <ul class="unsettled-match-list">
+            {% for match in unsettled_matches %}
+            <li>
+              <a href="{{ url_for('index', issue=selected_issue, match_id=match['match_id']) }}">{{ match['label'] }}</a>
+              <span>{{ match['reason'] }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% elif stats['collection_issue_analyses'] %}
+          <div class="summary-value">本期无待复查未结算赛事</div>
+          {% else %}
+          <div class="summary-value">本期全部赛事已结算</div>
+          {% endif %}
         </div>
       </div>
 
@@ -776,69 +793,6 @@
       </section>
 
 
-
-      <section class="section-card settlement-shell">
-        <div class="section-title prediction-shell-title">
-          <div>专家复核记录</div>
-          <div class="prediction-shell-title-note">高风险场次由专家 LLM 自动终审；历史 pending 记录仍可手工处理。</div>
-        </div>
-        <div class="settlement-shell-body">
-          {% if pending_manual_reviews %}
-          <div class="table-shell">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>比赛</th>
-                  <th>机器建议</th>
-                  <th>仲裁原因</th>
-                  <th>终审处理</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for row in pending_manual_reviews %}
-                {% set is_expert_review = row['effective_action_source'] in ['expert_llm', 'expert_llm_failed'] %}
-                <tr>
-                  <td>
-                    <div>{{ row['home_team'] }} vs {{ row['away_team'] }}</div>
-                    <div class="table-subline">{{ row['issue'] }} / {{ row['match_time'] }} / #{{ row['run_id'] }}</div>
-                  </td>
-                  <td>
-                    <div>{{ row['recommendation'] or '观望' }} / {{ settlement_outcome_labels.get(row['recommended_outcome'], row['recommended_outcome']) }}</div>
-                    <div class="table-subline">模型仓位 {{ '%.2f'|format(row['suggested_stake_pct'] or 0) }}%</div>
-                  </td>
-                  <td>
-                    <div>{{ row['arbiter_review_decision'] or 'manual_review' }}</div>
-                    <div class="table-subline">{{ row['manual_review_reason'] or row['arbiter_review_reason'] or '-' }}</div>
-                  </td>
-                  <td>
-                    {% if is_expert_review %}
-                    <div>{{ '专家失败保守观望' if row['effective_action_source'] == 'expert_llm_failed' else '专家自动终审' }}</div>
-                    <div class="table-subline">执行 {{ row['effective_recommendation'] or '观望' }} / 仓位 {{ '%.2f'|format(row['effective_stake_pct'] or 0) }}%</div>
-                    <div class="table-subline">{{ row['manual_review_notes'] or '-' }}</div>
-                    {% else %}
-                    <form method="post" action="{{ url_for('manual_review_resolve', run_id=row['run_id']) }}" class="stack-form">
-                      <input type="hidden" name="match_id" value="{{ row['match_id'] }}">
-                      <input type="hidden" name="issue" value="{{ selected_issue or row['issue'] }}">
-                      <select name="effective_recommendation">
-                        <option value="主推" {% if row['recommendation'] == '主推' %}selected{% endif %}>主推</option>
-                        <option value="轻仓" {% if row['recommendation'] == '轻仓' %}selected{% endif %}>轻仓</option>
-                        <option value="观望" {% if row['recommendation'] == '观望' %}selected{% endif %}>观望</option>
-                      </select>
-                      <input type="text" name="notes" placeholder="人工复核备注">
-                      <button type="submit" class="btn btn-secondary">提交人工处理</button>
-                    </form>
-                    {% endif %}
-                  </td>
-                </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
-          {% else %}
-          <div class="empty-state settlement-empty">当前筛选范围内没有专家复核记录。</div>
-          {% endif %}
-        </div>
-      </section>
 
       <section class="section-card prediction-shell">
         <div class="section-title prediction-shell-title">

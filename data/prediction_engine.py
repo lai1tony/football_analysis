@@ -46,7 +46,6 @@ from collection_repository import (
     list_backtest_rows,
     list_matches_by_issue,
     list_matches_pending_settlement,
-    list_pending_manual_review_runs,
     list_prediction_runs,
     save_feedback_log,
     save_strategy_shadow_run,
@@ -1596,34 +1595,6 @@ def _llm_action_gate(
     return gated_action, ""
 
 
-def _execution_status_from_row(row: Mapping[str, Any]) -> str:
-    manual_status = str(_row_field(row, "manual_review_status", "") or "")
-    if manual_status == "pending":
-        return "manual_review_pending"
-    if manual_status == "resolved":
-        action_source = str(_row_field(row, "effective_action_source", "") or "")
-        if action_source == "expert_llm":
-            return "expert_review_resolved"
-        if action_source == "expert_llm_failed":
-            return "expert_review_failed"
-        return "manual_review_resolved"
-    if manual_status == "expired":
-        return "manual_review_expired"
-    if manual_status == "superseded":
-        return "manual_review_superseded"
-    if (
-        str(_row_field(row, "arbiter_review_status", "") or "") == "completed"
-        and str(_row_field(row, "arbiter_review_decision", "") or "") == "downgrade"
-        and str(_row_field(row, "effective_action_source", "") or "") == "arbiter"
-    ):
-        return "arbiter_downgraded"
-    return "executable"
-
-
-def _execution_status_label(row: Mapping[str, Any]) -> str:
-    return EXECUTION_STATUS_LABELS.get(_execution_status_from_row(row), "executable")
-
-
 def _resolved_effective_action(row: Mapping[str, Any]) -> tuple[str, float]:
     effective_action = str(_row_field(row, "effective_recommendation", "") or "").strip()
     if effective_action:
@@ -1701,35 +1672,6 @@ MODEL_UPDATE_FIELDS = {
 def _model_update_fields(model_type: str, updates: Mapping[str, Any]) -> dict[str, Any]:
     allowed = MODEL_UPDATE_FIELDS.get(str(model_type or "").strip().lower(), set())
     return {key: value for key, value in updates.items() if key in allowed}
-
-
-def _risk_context_from_run(row: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "recommended_outcome": str(_row_field(row, "recommended_outcome", "") or ""),
-        "expected_values": _expected_values_from_run(row),
-        "confidence": safe_float(_row_field(row, "confidence_score")),
-        "quality_score": safe_float(_row_field(row, "quality_score")),
-        "model_agreement": safe_float(_row_field(row, "model_agreement")),
-        "probabilities": {
-            "home": safe_float(_row_field(row, "final_home_prob")),
-            "draw": safe_float(_row_field(row, "final_draw_prob")),
-            "away": safe_float(_row_field(row, "final_away_prob")),
-        },
-        "market_odds": {
-            "home": safe_float(_row_field(row, "market_odds_home")),
-            "draw": safe_float(_row_field(row, "market_odds_draw")),
-            "away": safe_float(_row_field(row, "market_odds_away")),
-        },
-        "stake_pct": safe_float(_row_field(row, "suggested_stake_pct")),
-    }
-
-
-def _expected_values_from_run(row: Mapping[str, Any]) -> dict[str, float]:
-    return {
-        "home": safe_float(_row_field(row, "ev_home")),
-        "draw": safe_float(_row_field(row, "ev_draw")),
-        "away": safe_float(_row_field(row, "ev_away")),
-    }
 
 
 def _promotion_constraints_pass(
@@ -3904,41 +3846,76 @@ def _build_review_model_prediction_prompt(collected_data: Mapping[str, Any]) -> 
             str(outcome_data.get("over_under_summary", "") or "")
         )
     return (
-        "请只依据下列已采集的足球赛事数据，独立预测全场胜平负。"
-        "不得引用或猜测任何未提供的数据。\n"
-        "只判断常规时间及伤停补时的主胜、平局或主负，不预测亚洲让球方向。"
-        "胜平负编码固定为 3=主胜、1=平局、0=主负。"
-        "理由只说明胜平负判断的采集依据。\n"
-        "只输出包含以下两个字段的 JSON："
+        "仅依据下列采集数据独立预测全场胜平负：常规时间含伤停补时，不含加时赛和点球大战。"
+        "不得引用或猜测未提供数据、补充球员/战意/天气/战术消息，或借用其他模型结论；"
+        "不预测亚洲让球方向或大小球结论。\n"
+        "核对 elo_home、elo_away 的实力评级、排名、积分、胜平负、净胜球；"
+        "积分榜描述仅为实力代理，不视为标准 Elo。场次已知时比较场均积分，"
+        "不直接比较不同联赛或场次的原始积分。身价仅作实力补充，不等于本场阵容实力或必胜。\n"
+        "结合近期及主客场积分效率、进失球和攻守；已有 xG 与实际进球交叉核对。"
+        "依据已提供伤停、阵容和赛程判断影响，区分预计与确认首发。\n"
+        "以欧洲赔率及初盘至即时变化作为市场参照，对照基本面；投注比、热度仅作辅助，"
+        "不直接当作真实胜率或据此编造庄家意图。比较主胜、平局、主负的相对可能性，"
+        "重点检验实力接近、低进球、攻守抵消时的平局；不能因一方更强略过平局。"
+        "选证据最支持的赛果，不以高赔率回报代替赛果可能性。\n"
+        "考虑样本大小、对手强弱、时效；避免单场大胜大败或陈旧交锋主导，"
+        "同一战绩衍生指标和重复来源不重复加权。缺失为未知，不是零或双方相同；"
+        "冲突按口径、时效、可信度取舍，不编造精确概率或固定权重。\n"
+        "编码固定为 3=主胜、1=平局、0=主负。理由用简短中文说明关键差异、"
+        "支持赛果的采集事实及主要反证或信息缺口，不能仅写更强或状态更好。\n"
+        "只输出以下两字段 JSON，不加 Markdown、额外字段或分析过程："
         '{"wdl":3,"reason":"简短中文胜平负依据"}\n'
         f"赛事采集数据：{json.dumps(outcome_data, ensure_ascii=False, default=str)}"
     )
 
 
 def _build_review_model_handicap_prompt(collected_data: Mapping[str, Any]) -> str:
+    handicap_summary = str(collected_data.get("asian_handicap_summary", "") or "")
     handicap_data = dict(collected_data)
+    handicap_data["handicap_settlement_quote"] = collection_service.format_asian_handicap_quote_summary(
+        handicap_summary.partition("公司明细=")[0]
+    )
     handicap_data["asian_handicap_summary"] = (
-        collection_service.format_asian_handicap_quote_summary(
-            str(handicap_data.get("asian_handicap_summary", "") or "")
-        )
+        collection_service.format_asian_handicap_quote_summary(handicap_summary)
     )
     if "over_under_summary" in handicap_data:
         handicap_data["over_under_summary"] = collection_service.format_over_under_quote_summary(
             str(handicap_data.get("over_under_summary", "") or "")
         )
     return (
-        "请只依据下列已采集的足球赛事数据，独立预测全场亚洲让球盘方向。"
-        "不得引用或猜测任何未提供的数据，不预测或输出胜平负结论。\n"
-        "让球方向只能填 home 或 away，表示按即时亚洲盘口结算后预测赢盘的一方。"
-        "不得把看好谁获胜、球队更强或主观赛果倾向直接当作赢盘依据。\n"
-        "应独立评估常规时间及伤停补时的净胜球分布与盘口门槛，结合两边水位判断。"
+        "仅依据下列采集数据独立预测全场亚洲让球盘：常规时间含伤停补时，不含加时赛和点球大战。"
+        "不得引用或猜测未提供数据、补充球员或战意消息、借用其他模型结论；"
+        "不预测或输出胜平负、大小球或具体比分。\n"
+        "方向只能填 home 或 away，表示按即时亚洲盘口结算后预测赢盘的一方；"
+        "赢球、实力更强或主观赛果倾向不能直接当作赢盘依据。\n"
+        "必须以 handicap_settlement_quote 的公司及即时盘口作为本场结算基准，"
+        "理由中的方向、公司、门槛和结算情景须一致；其他公司报价仅用于检验分歧。\n"
+        "核对 elo_home、elo_away 的实力评级、排名、积分、净胜球；积分榜描述仅为实力代理。"
+        "场次已知时比较积分效率，不直接比较不同联赛或场次的原始积分。"
+        "结合近期及主客场攻守、进失球、已有 xG、身价、伤停阵容、赛程，"
+        "分别比较主队进攻对客队防守、客队进攻对主队防守，检验赛季优势是否被"
+        "本场主客场表现或近期反向走势抵消，再比较双方在同一结算门槛下的赢盘依据。"
+        "不能先认定强队再替其寻找赢盘理由；身价仅作补充，预计阵容不等于确认阵容。\n"
+        "浅盘须单独检验净胜球接近零及平局的情景：平手盘平局走水，"
+        "让平手/半球平局输半，让半球平局全输；不败能力不能直接当作取胜能力。"
+        "受让方也须有控制净负球的正面证据，不能因让球方优势不足就自动选受让。\n"
         "按主队净胜球加主队结算盘口判断：正值主队赢盘、负值客队赢盘、零值走水；"
-        "四分之一盘口拆成相邻两个半球步长盘口分别结算，区分赢盘、赢半、走水、输半和输盘。"
-        "例如主队让一球半，即使主队赢一球，仍是客队赢盘。\n"
-        "逐家公司评估所提供的初盘、即时盘口和两边水位，不得跨公司取平均或改变让与受让。"
-        "理由必须说明净胜球与该盘口门槛的关系及采集依据，"
-        "使用该报价的中文盘口名称，不要用小数表示让球球数。\n"
-        "只输出包含以下两个字段的 JSON："
+        "四分之一盘口拆为相邻两个半球步长盘口分别结算，区分赢盘、赢半、走水、输半、输盘。"
+        "例如主队让一球半却只赢一球，客队赢盘。\n"
+        "逐家公司评估初盘、即时盘口、两边水位及其变化，对照基本面；不得跨公司平均或改变让与受让。"
+        "低水、热门、升降盘不能单独证明赢盘，不得凭报价编造庄家意图。"
+        "公司门槛不同时分别检验方向，浅盘优势不能直接套用深盘；"
+        "选择基准即时盘口下赢盘证据更充分的一方，不以高水回报代替赢盘机会。\n"
+        "不让小样本、单场大比分或陈旧交锋主导；同一战绩或来源不重复加权。"
+        "缺失为未知，不是零或双方相同；冲突按口径、时效、可信度取舍，"
+        "不编造精确预期进球或未经校准的概率。"
+        "阵容模块提示、未查到明确伤停都不代表阵容齐整，不能作为任一方的优势依据。\n"
+        "先检验最强反证能否推翻所选方向；若仍选该方向，理由简述为何支持证据更强，"
+        "不能只列反证而不作取舍。双方证据接近或关键资料不足时，明确说明优势有限及缺口。\n"
+        "理由用简短中文说明实力或攻守事实与净胜球、基准盘口门槛的关系，"
+        "注明基准公司、主要盘口分歧及主要反证或信息缺口；"
+        "使用该报价的中文盘口名称，不用小数表示让球球数。\n"
+        "只输出以下两字段 JSON，不加 Markdown、额外字段或分析过程："
         '{"handicap_side":"home|away","reason":"简短中文让球依据"}\n'
         f"赛事采集数据：{json.dumps(handicap_data, ensure_ascii=False, default=str)}"
     )
@@ -4119,15 +4096,29 @@ def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> 
         if "over_under_summary:" not in line
     )
     return (
-        "请只依据下列全部已采集的足球赛事数据，独立预测全场大小球。"
-        "仅计算常规时间及伤停补时两队总进球，不含加时赛和点球大战。"
-        "不得引用、猜测未提供的数据或其他预测模型的结论。\n"
-        "必须使用 over_under_summary 中各家公司真实即时盘口，"
-        "逐家公司结合初盘、即时盘及大小两边水位判断，不得改成固定2.5球或推测盘口。"
-        "总进球高于盘口时大球赢，低于盘口时小球赢，整数盘口相等时走水；"
-        "四分之一盘口拆成相邻两个半球步长盘口分别结算，区分赢半和输半。"
+        "仅依据下列全部采集数据独立预测全场大小球：常规时间含伤停补时的两队总进球，"
+        "不含加时赛和点球大战。不得引用或猜测未提供数据、补充球员/战术/天气/战意消息，"
+        "或借用其他模型结论。\n"
+        "分别评估主队进攻对客队防守、客队进攻对主队防守，结合近期及主客场进失球、"
+        "已有 xG 与实际进球差异，判断总进球范围。核对实力、排名、积分、身价对攻守差距的影响；"
+        "强队、积分高或一方占优不等于大球，实力接近不等于小球。"
+        "积分榜描述不视为标准 Elo，不直接比较不同联赛或场次的原始积分。\n"
+        "依据已提供伤停阵容、轮换、赛程、节奏判断进球影响，区分预计与确认阵容。"
+        "考虑样本大小、对手强弱、时效，不让单场大比分、短期进球波动或陈旧交锋主导；"
+        "同一记录或重复来源不重复加权，不编造精确预期进球或概率。\n"
+        "必须使用 over_under_summary 各家公司真实即时盘口，逐家公司对照初盘、即时盘及大小两边水位，"
+        "比较该门槛下的大球和小球机会；不得固定为2.5球、推测盘口、跨公司平均盘口或拼接水位。"
+        "盘口和水位仅作市场参照，低水、热度、升降盘不能单独证明方向，不得凭报价编造庄家意图。"
+        "不同公司盘口分别检验，低盘口的大球依据不能直接套用高盘口。\n"
+        "总进球高于盘口大球赢，低于盘口小球赢，整数盘相等走水；"
+        "四分之一盘口拆为相邻两个半球步长盘口分别结算，区分赢半、输半。"
         "例如2.75球拆为2.5和3球，总进球3球时大球赢半、小球输半。\n"
-        "只输出包含以下两个字段的 JSON，不输出胜平负、让球方向、比分或新盘口："
+        "缺失为未知，不是零进球或双方相同；冲突按口径、时效、可信度取舍。"
+        "选择所依据即时盘口下证据更充分的一边，不以高水回报代替判断。\n"
+        "理由用简短中文说明关键攻守事实、所依据公司及真实即时大小球盘口、"
+        "总进球范围与门槛的关系、主要反证或信息缺口。\n"
+        "只输出以下两字段 JSON，不加 Markdown、额外字段或分析过程，"
+        "不输出胜平负、让球方向、比分或新盘口："
         '{"over_under":"over|under","reason":"简短中文大小球依据"}\n'
         f"赛事采集数据：{json.dumps(over_under_data, ensure_ascii=False, default=str)}"
     )
@@ -6773,99 +6764,6 @@ def _refresh_auto_handicap_feedback(run_id: int) -> None:
     )
 
 
-def resolve_manual_review(
-    run_id: int,
-    effective_recommendation: str,
-    notes: str = "",
-) -> dict[str, Any]:
-    init_db()
-    pending_run = get_prediction_run(run_id)
-    if pending_run is None:
-        raise RuntimeError(f"未找到 run_id={run_id} 的预测记录")
-
-    match_id = str(_row_field(pending_run, "match_id", "") or "")
-    now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    expire_pending_manual_reviews(match_id=match_id, now_text=now_text)
-    pending_run = get_prediction_run(run_id)
-    if pending_run is None:
-        raise RuntimeError(f"未找到 run_id={run_id} 的预测记录")
-
-    latest_runs = list_prediction_runs(match_id, limit=1) if match_id else []
-    latest_run_id = int(_row_field(latest_runs[0], "run_id", 0) or 0) if latest_runs else 0
-    if latest_run_id and latest_run_id != int(run_id):
-        if str(_row_field(pending_run, "manual_review_status", "") or "") == "pending":
-            supersede_pending_manual_reviews(
-                match_id,
-                exclude_run_id=latest_run_id,
-                resolved_at=now_text,
-            )
-        raise RuntimeError("该人工复核任务已被当前场次最新 run 覆盖")
-
-    manual_status = str(_row_field(pending_run, "manual_review_status", "") or "")
-    if manual_status != "pending":
-        status_messages = {
-            "resolved": "该人工复核任务已处理完成",
-            "expired": "该人工复核任务已过期，开赛后不再允许处理",
-            "superseded": "该人工复核任务已被当前场次最新 run 覆盖",
-        }
-        raise RuntimeError(status_messages.get(manual_status, "当前 run 不处于待人工复核状态"))
-
-    raw_action = str(effective_recommendation or "").strip()
-    if not raw_action:
-        raise RuntimeError("请选择人工复核动作")
-    action = _action_label(raw_action)
-    if action not in ACTION_LEVELS:
-        raise RuntimeError("人工复核动作只能是主推 / 轻仓 / 观望")
-
-    risk_context = _risk_context_from_run(pending_run)
-    stake_pct = 0.0 if action == "观望" else _stake_for_action(action, risk_context)
-    update_prediction_run_fields(
-        run_id,
-        {
-            "effective_recommendation": action,
-            "effective_stake_pct": stake_pct,
-            "effective_action_source": "manual_review",
-            "manual_review_status": "resolved",
-            "manual_review_resolved_at": now_text,
-            "manual_review_notes": str(notes or "").strip(),
-        },
-    )
-
-    updated_run = get_prediction_run(run_id)
-    match_row = get_match_analysis(match_id)
-    match_label = (
-        f"{_row_field(match_row, 'home_team', '')} vs {_row_field(match_row, 'away_team', '')}"
-        if match_row is not None
-        else match_id
-    )
-    status_message = (
-        f"已完成人工复核：{match_label} / run #{run_id}；"
-        f"执行动作调整为 {action}"
-    )
-    return {
-        "run_id": int(run_id),
-        "match_id": match_id,
-        "effective_recommendation": action,
-        "effective_stake_pct": stake_pct,
-        "effective_action_source": "manual_review",
-        "manual_review_status": "resolved",
-        "manual_review_notes": str(notes or "").strip(),
-        "execution_status": (
-            _execution_status_from_row(updated_run)
-            if updated_run is not None
-            else "manual_review_resolved"
-        ),
-        "execution_status_label": (
-            _execution_status_label(updated_run)
-            if updated_run is not None
-            else EXECUTION_STATUS_LABELS.get("manual_review_resolved", "已人工处理")
-        ),
-        "task_message": status_message,
-        "status_message": status_message,
-        "status_level": "success",
-    }
-
-
 def record_feedback(
     prediction_run_id: int,
     match_id: str,
@@ -7040,6 +6938,18 @@ def _settle_match_row(
         str(_row_field(match_row, "result_status", "") or "") == "manual_override"
         and str(_row_field(match_row, "actual_result", "") or "").strip() in {"home", "draw", "away"}
     )
+    if refresh_prediction and result_entry is None:
+        stored_result = str(_row_field(match_row, "actual_result", "") or "").strip()
+        stored_score = str(_row_field(match_row, "actual_score", "") or "").strip()
+        if stored_result in {"home", "draw", "away"} and stored_score:
+            if not manual_override_active:
+                result_entry = {
+                    "actual_result": stored_result,
+                    "actual_score": stored_score,
+                    "result_source_url": str(_row_field(match_row, "result_source_url", "") or "").strip(),
+                }
+        else:
+            result_entry = _fallback_result_from_match_row(match_row)
     if manual_override_active:
         effective_result = {
             "actual_result": str(_row_field(match_row, "actual_result", "")).strip(),
@@ -7083,7 +6993,8 @@ def _settle_match_row(
                 result_synced_count = 1
     else:
         if result_entry is None:
-            result_entry = _fallback_result_from_match_row(match_row)
+            if not refresh_prediction:
+                result_entry = _fallback_result_from_match_row(match_row)
             if result_entry is None:
                 skip_entry = _build_skip_entry(match_row, issue_text, "未命中完场赛果")
                 _emit_progress(
@@ -7375,7 +7286,7 @@ def settle_issue_results(
             "status_level": "warning",
         }
 
-    result_entries = fetch_issue_results(issue_text)
+    result_entries = [] if refresh_prediction else fetch_issue_results(issue_text)
     result_map = {str(entry["match_id"]): entry for entry in result_entries}
     total_matches = len(scoped_rows)
     result_synced_count = 0
@@ -11811,7 +11722,6 @@ __all__ = [
     "predict_issue",
     "predict_match",
     "record_feedback",
-    "resolve_manual_review",
     "run_data_quality",
     "run_legacy_market_model",
     "run_ml_model",

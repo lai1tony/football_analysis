@@ -42,11 +42,11 @@ class HistoricalReviewUITests(unittest.TestCase):
             "list_matches_by_issue": [analysis], "list_issues": ["26188"],
             "get_match_analysis": analysis, "list_prediction_runs": [self.run],
             "get_canonical_prediction_run": self.run, "get_feedback_log": feedback,
-            "list_pending_manual_review_runs": [], "get_collection_stats": {},
+            "get_collection_stats": {},
             "get_feedback_summary": summary or {}, "build_sections": [],
             "list_odds_snapshots_for_match": [],
             "build_asian_handicap_summary_from_snapshots": "",
-            "sync_matches": None, "expire_pending_manual_reviews": None,
+            "sync_matches": None,
         }
         with ExitStack() as stack:
             for name, value in values.items():
@@ -117,7 +117,6 @@ class HistoricalReviewUITests(unittest.TestCase):
             patch.object(web_app_module, "get_database_status", return_value={"read_only": True, "message": ""}),
             patch.object(web_app_module, "list_matches_by_issue", return_value=[]),
             patch.object(web_app_module, "list_issues", return_value=["26189", "26188"]),
-            patch.object(web_app_module, "list_pending_manual_review_runs", return_value=[]),
             patch.object(web_app_module, "get_collection_stats", return_value={}),
             patch.object(web_app_module, "build_sections", return_value=[]),
             patch.object(web_app_module, "get_feedback_summary", side_effect=[history, current]) as summary,

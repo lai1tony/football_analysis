@@ -123,7 +123,6 @@ class HandicapDisplaySourceTests(unittest.TestCase):
             "list_prediction_runs": [self.run],
             "get_canonical_prediction_run": self.run,
             "get_feedback_log": None,
-            "list_pending_manual_review_runs": [],
             "get_collection_stats": {},
             "get_feedback_summary": {},
             "build_sections": [],

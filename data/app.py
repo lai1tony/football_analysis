@@ -7,7 +7,6 @@ from flask import Flask, jsonify, redirect, render_template, request, url_for
 from action_policy import stake_for_action
 from collection_repository import (
     DatabaseWriteUnavailableError,
-    expire_pending_manual_reviews,
     get_database_status,
     list_odds_snapshots_for_match,
 )
@@ -34,14 +33,12 @@ from collector_store import (
     list_selectable_matches,
     list_issues,
     list_matches_by_issue,
-    list_pending_manual_review_runs,
     list_prediction_runs,
     predict_issue,
     predict_match,
     record_feedback,
     remove_matches,
     remove_selectable_match,
-    resolve_manual_review,
     settle_match_result,
     settle_issue_results,
     sync_finished_date_matches,
@@ -68,7 +65,7 @@ from asian_handicap_math import settlement_state
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261229-07"
+APP_VERSION = "Ver20261231-04"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 
@@ -639,12 +636,6 @@ def index():
     if matches and selected_match_id not in available_match_ids:
         selected_match_id = matches[0]["match_id"]
 
-    if not db_status["read_only"]:
-        try:
-            expire_pending_manual_reviews()
-        except DatabaseWriteUnavailableError:
-            db_status = get_database_status()
-
     current = (
         _decorate_collection_row(get_match_analysis(selected_match_id))
         if selected_match_id
@@ -661,18 +652,36 @@ def index():
         if canonical_prediction is not None
         else None
     )
+    unsettled_matches = []
     for match in matches:
         actual_result = str(match.get("actual_result", "") or "").strip()
-        if actual_result not in {"home", "draw", "away"}:
-            continue
-
         match_id = str(match.get("match_id", "") or "").strip()
         prediction = (
             canonical_prediction
             if match_id == selected_match_id
             else get_canonical_prediction_run(match_id)
         )
-        if prediction is None:
+        feedback = (
+            canonical_feedback
+            if match_id == selected_match_id
+            else get_feedback_log(int(prediction["run_id"]))
+        ) if prediction is not None else None
+        feedback_data = dict(feedback) if feedback is not None else {}
+        if (
+            match["collection_status"] != "failed"
+            and feedback_data.get("actual_result") not in {"home", "draw", "away"}
+        ):
+            reasons = []
+            if actual_result not in {"home", "draw", "away"}:
+                reasons.append("缺少赛果")
+            if prediction is None:
+                reasons.append("缺少可结算预测")
+            unsettled_matches.append({
+                "match_id": match_id,
+                "label": f"{match.get('match_no', '')}. {match.get('home_team', '')} vs {match.get('away_team', '')}",
+                "reason": "；".join(reasons) if reasons else "缺少结算反馈",
+            })
+        if actual_result not in {"home", "draw", "away"} or prediction is None:
             continue
         if (
             prediction["strategy_version"] == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
@@ -680,13 +689,7 @@ def index():
         ):
             match["prediction_miss_label"] = "赛后复盘"
             continue
-        feedback = (
-            canonical_feedback
-            if match_id == selected_match_id
-            else get_feedback_log(int(prediction["run_id"]))
-        )
         prediction_data = dict(prediction)
-        feedback_data = dict(feedback) if feedback is not None else {}
         wdl_missed = (
             prediction_data.get("recommended_outcome") in {"home", "draw", "away"}
             and feedback_data.get("hit_recommendation") is not None
@@ -703,7 +706,6 @@ def index():
             "胜平负未命中" if wdl_missed else
             "让球盘未命中" if handicap_missed else ""
         )
-    pending_manual_reviews = list_pending_manual_review_runs(selected_issue or None, limit=12)
     selectable_matches = []
     selectable_error = ""
     if show_select_matches and not db_status["read_only"]:
@@ -757,12 +759,12 @@ def index():
         canonical_prediction=canonical_prediction,
         canonical_feedback=canonical_feedback,
         prediction_runs=prediction_runs,
-        pending_manual_reviews=pending_manual_reviews,
         selected_match_id=selected_match_id,
         selected_issue=selected_issue,
         available_match_ids=available_match_ids,
         issues=issues,
         stats=stats,
+        unsettled_matches=unsettled_matches,
         collection_issue_matches=collection_issue_matches,
         review_model_feedback_summary=review_model_feedback_summary,
         review_model_unreviewed_matches=review_model_unreviewed_matches,
@@ -1131,23 +1133,6 @@ def settle_single(match_id: str):
         match_id=match_id,
         issue=issue,
     )
-
-
-@app.post("/manual-review/<int:run_id>/resolve")
-def manual_review_resolve(run_id: int):
-    _ensure_db_initialized()
-    issue = request.form.get("issue", "")
-    match_id = request.form.get("match_id", "")
-    return _run_action(
-        lambda: resolve_manual_review(
-            run_id,
-            request.form.get("effective_recommendation", "").strip(),
-            request.form.get("notes", "").strip(),
-        ),
-        match_id=match_id,
-        issue=issue,
-    )
-
 
 
 @app.post("/feedback/<match_id>")

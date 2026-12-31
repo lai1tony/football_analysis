@@ -136,7 +136,7 @@ class OverUnderDisplayTests(unittest.TestCase):
                     "list_matches_by_issue": [analysis], "list_issues": ["20261226"],
                     "get_match_analysis": analysis, "list_prediction_runs": [{**run, **fields}],
                     "get_canonical_prediction_run": run, "get_feedback_log": None,
-                    "list_pending_manual_review_runs": [], "get_collection_stats": {},
+                    "get_collection_stats": {},
                     "get_feedback_summary": {
                         "review_model_over_under_samples": 8,
                         "review_model_over_under_hits": 5,

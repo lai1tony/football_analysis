@@ -133,6 +133,35 @@ class ReviewModelPredictionTests(unittest.TestCase):
         self.assertEqual(result["handicap_home_odds"], 0.88)
         self.assertEqual(result["handicap_away_odds"], 0.98)
 
+    def test_handicap_prompt_anchors_reason_to_persisted_primary_quote(self) -> None:
+        collected = {
+            "home_team": "主队",
+            "away_team": "客队",
+            "asian_handicap_summary": (
+                "500亚盘单公司 初盘 0.90/主队让球半/0.95"
+                " -> 即时 0.88/主队让球半/0.98；盘口公司=立博；"
+                "公司明细=Bet365 初盘 0.91/主队让球半/两球/0.93"
+                " -> 即时 0.89/主队让球半/两球/0.95；"
+                "立博 初盘 0.90/主队让球半/0.95"
+                " -> 即时 0.88/主队让球半/0.98；"
+                "快照时间=2026-12-20 10:00:00；来源=500.com/yazhi"
+            ),
+        }
+        prompt = prediction_engine._build_review_model_handicap_prompt(collected)
+        prompt_data = json.loads(prompt.split("赛事采集数据：", 1)[1])
+        self.assertEqual(
+            prompt_data["handicap_settlement_quote"],
+            "立博：初盘 主队让球半（主队水位 0.9，客队水位 0.95）"
+            " → 即时 主队让球半（主队水位 0.88，客队水位 0.98）",
+        )
+        self.assertIn("Bet365：初盘 主队让球半/两球", prompt_data["asian_handicap_summary"])
+        result = prediction_engine._parse_review_model_prediction_payload(
+            '{"wdl":3,"handicap_side":"home"}', collected,
+        )
+        self.assertEqual(result["handicap_line"], -1.5)
+        self.assertEqual(result["handicap_home_odds"], 0.88)
+        self.assertEqual(result["handicap_away_odds"], 0.98)
+
     def test_review_model_maps_only_the_supported_wdl_codes(self) -> None:
         collected = {
             "asian_handicap_summary": self.row["asian_handicap_summary"],
