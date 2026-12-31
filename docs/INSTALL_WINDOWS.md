@@ -1,5 +1,7 @@
 # Football Analysis Windows 安装部署说明
 
+从 GitHub 获取源码的新环境，请使用 [源码部署指南](DEPLOYMENT.md)。下面的安装包内容和携带历史数据库、配置的说明适用于私有安装包。
+
 ## 安装包内容
 
 安装包包含当前项目代码、`data/football_data.db` 历史数据库、当前 `.env` 配置、Python 依赖清单、Node/Playwright 依赖清单、安装脚本和启动脚本。
@@ -72,7 +74,7 @@ npx playwright install chromium
 data\football_data.db
 ```
 
-安装包已携带当前数据库。备份时直接复制该文件即可。系统启动后会继续在该 SQLite 文件中写入新采集、新预测和反馈。
+私有安装包已携带当前数据库。备份前停止网页服务及后台写入脚本，按 [源码部署指南](DEPLOYMENT.md) 的 SQLite 备份和迁移步骤操作。系统启动后会继续在该 SQLite 文件中写入新采集、新预测和反馈。
 
 ## 常用操作
 
@@ -100,5 +102,5 @@ powershell -ExecutionPolicy Bypass -File installer\install.ps1
 
 如果 Playwright 下载失败：检查网络、代理、npm 源，或设置 `PLAYWRIGHT_DOWNLOAD_HOST` 后重新执行安装脚本。
 
-如果 SQLite 显示只读或 locked：确认没有多个程序同时打开 `data\football_data.db`，删除残留的 `data\football_data.db-journal` 前请先备份数据库。
+如果 SQLite 显示只读或 locked：停止重复服务和后台写入脚本，备份当前实际使用的数据库，再排查锁定及恢复库状态。不要直接删除 `data\football_data.db-journal`，它可能包含待恢复的数据。
 

@@ -2,6 +2,8 @@
 
 本文档描述当前 Python + Flask + SQLite 原型的实际运行方式。
 
+从 GitHub 首次部署到新环境，请先按 [源码部署指南](docs/DEPLOYMENT.md) 完成安装、当前模型配置和数据库初始化；本文保留日常运行与维护命令。
+
 ## 环境要求
 
 - Windows 10/11。
@@ -66,11 +68,11 @@ FOOTBALL_SCRAPER_BACKEND=requests
 python data/app.py
 ```
 
-本机如果 `python` 打开 Microsoft Store 或 `py` launcher 报找不到旧版本，使用明确的 Python 3.12 路径:
+如果 `python` 打开 Microsoft Store 或 `py` launcher 报找不到旧版本，先按源码部署指南创建虚拟环境，再使用项目内的解释器:
 
 ```powershell
-C:\Users\15696\AppData\Local\Programs\Python\Python312\python.exe data\check_runtime.py
-C:\Users\15696\AppData\Local\Programs\Python\Python312\python.exe data\app.py
+.\.venv\Scripts\python.exe data\check_runtime.py
+.\.venv\Scripts\python.exe data\app.py
 ```
 
 访问:

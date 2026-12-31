@@ -2,6 +2,8 @@
 
 当前仓库的真实可运行系统是 `data/` 下的 Python + Flask + SQLite 应用。根目录中曾经出现过面向更大前端系统或旧 TypeScript 实现的说明，但当前 checkout 不包含可运行的 Next.js/TypeScript 应用，维护时以本文件和 `data/README.md` 为准。
 
+首次从 GitHub 部署，请阅读 [详细源码部署指南](docs/DEPLOYMENT.md)，按步骤完成环境安装、API 配置、首次自动建库、历史数据迁移和后续升级。
+
 ## 当前状态
 
 - Web UI: `python data/app.py`，默认访问 `http://127.0.0.1:5050/`。
@@ -65,10 +67,10 @@ python data/football_data_handicap_models.py blind-test
 python data/app.py
 ```
 
-如果 Windows 上的 `python` 命中 Microsoft Store 占位程序或 `py` launcher 指向失效版本，先运行:
+如果 Windows 上的 `python` 命中 Microsoft Store 占位程序或 `py` launcher 指向失效版本，先按源码部署指南完成安装，再使用项目虚拟环境检查:
 
 ```powershell
-C:\Users\15696\AppData\Local\Programs\Python\Python312\python.exe data\check_runtime.py
+.\.venv\Scripts\python.exe data\check_runtime.py
 ```
 
 确认依赖可用后，用同一个 Python 跑下面的 CLI 命令。
@@ -164,6 +166,7 @@ python data/collect_current_first_match.py
 
 ## 主要文档
 
+- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): 从 GitHub 部署到新环境的完整步骤、自动建库和数据迁移。
 - `data/README.md`: 当前 Python 数据与预测模块的技术说明。
 - `docs/USAGE.md`: 页面操作、当前让球盘生产规则和历史指标口径。
 - `docs/architecture/`: 当前采集、预测、数据库和维护流程图。
