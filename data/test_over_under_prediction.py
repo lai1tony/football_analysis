@@ -89,6 +89,53 @@ class OverUnderPredictionTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 pe._parse_review_model_over_under_response(json.dumps(payload))
 
+    def test_recent_form_details_are_sent_as_four_structured_groups(self) -> None:
+        row = match_data()
+        details = {
+            key: {
+                "team": "Alpha" if key.startswith("home") else "Beta",
+                "venue": venue, "source": "500",
+                "records": [{"competition": "TestCup", "date": "2026-12-20",
+                             "home_team": "Alpha", "away_team": "Beta", "score": "3-1",
+                             "handicap": "-0.5", "half_time": "2-0", "result": "胜",
+                             "handicap_result": "赢", "over_under": "大"}],
+                "summary": {"count": 1, "wins": 1, "draws": 0, "losses": 0,
+                            "goals_for": 3, "goals_against": 1, "goal_difference": 2,
+                            "win_rate": 100.0},
+            }
+            for key, venue in (("home_recent", "all"), ("away_recent", "all"),
+                               ("home_home", "home"), ("away_away", "away"))
+        }
+        row["recent_form_details"] = json.dumps(details, ensure_ascii=False)
+        with patch("prediction_engine._request_review_response", return_value={
+            "content": '{"over_under":"over","reason":"逐场攻守依据"}',
+        }) as request:
+            result = pe.run_review_model_over_under_prediction(row, prediction_at="2026-12-26 12:00:00")
+        self.assertEqual(result["status"], "completed")
+        prompt = request.call_args.kwargs["messages"][1]["content"]
+        supplied = json.loads(prompt.split("赛事采集数据：", 1)[1])
+        self.assertEqual(supplied["recent_form_details"], details)
+        for instruction in ("近5场", "实际有效场次", "半场", "历史大小", "本场即时盘口", "不重复加权",
+                            "score/half_time 按该场主客队顺序", "result/handicap_result 按该组 team 视角",
+                            "负为主队让球、正为主队受让", "不是大小球门槛", "加时或点球风险",
+                            "不能直接当作90分钟总进球依据"):
+            self.assertIn(instruction, prompt)
+
+    def test_invalid_or_missing_recent_form_details_keep_legacy_prediction_working(self) -> None:
+        for details in (None, "", "not-json", "[]", "null", "123"):
+            row = match_data()
+            if details is not None:
+                row["recent_form_details"] = details
+            with self.subTest(details=details), patch("prediction_engine._request_review_response", return_value={
+                "content": '{"over_under":"under","reason":"已有摘要依据"}',
+            }) as request:
+                result = pe.run_review_model_over_under_prediction(row, prediction_at="2026-12-26 12:00:00")
+                self.assertEqual(result["status"], "completed")
+                prompt = request.call_args.kwargs["messages"][1]["content"]
+                supplied = json.loads(prompt.split("赛事采集数据：", 1)[1])
+                self.assertNotIn("recent_form_details", supplied)
+                self.assertEqual(supplied["recent_form_home"], "主队近期6场进12球")
+
     def test_missing_invalid_late_and_post_kickoff_quotes_skip_request(self) -> None:
         for summary in ("", "{}", "not-json", "late", "post-kickoff"):
             row = match_data()

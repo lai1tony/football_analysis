@@ -13,7 +13,7 @@ from urllib.parse import quote_plus
 
 from bs4 import BeautifulSoup
 
-from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings
+from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings, reuse_playwright_browser
 
 
 ANYSEARCH_COMMAND = [
@@ -460,7 +460,7 @@ def fetch_team_market_value_via_playwright(team_name: str) -> TeamMarketValue:
     if cached_reason:
         result.error = f"playwright market value skipped: cached failure: {cached_reason}"
         return result
-    browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+    browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     try:
         result = fetch_team_market_value_with_browser(browser, team_name)
         if result.value_eur_m > 0:

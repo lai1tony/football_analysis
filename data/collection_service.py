@@ -35,7 +35,9 @@ from collection_repository import (
 from collection_strategy import DIMENSION_FIELDS, apply_unified_collection_strategy
 from config_service import request_openai_compatible_chat
 from feature_engine import _handicap_line_to_float, build_feature_snapshot, extract_asian_handicap, format_handicap_magnitude
+from playwright_cli_client import collection_browser_session
 from source_500_client import (
+    _browser_state_file,
     LIVE_SELECTABLE_URL,
     fetch_current_matches,
     fetch_html,
@@ -46,6 +48,7 @@ from source_500_client import (
 )
 from source_lineup_client import build_failure_notes, supplement_injury_or_lineup_notes
 from source_supplement_client import supplement_match_data
+from team_name_aliases import resolve_team_aliases
 
 
 LIANSAI_BASE_URL = "https://liansai.500.com"
@@ -1751,6 +1754,114 @@ def extract_recent_forms(html: str) -> tuple[str, str]:
     )
 
 
+def _extract_recent_form_group(section, team: str, venue: str, cutoff: str, match_id: str) -> dict:
+    group = {"team": team, "venue": venue, "records": [], "summary": {}}
+    if section is None or not cutoff:
+        return group
+    source_team = _section_text(section.select_one(".team_name")) or team
+    if not team or not set(resolve_team_aliases(team)).intersection(resolve_team_aliases(source_team)):
+        group["note"] = "页面球队与本场球队不匹配，未使用逐场数据"
+        return group
+    team = source_team
+    group["team"] = team
+    table = section.find("table")
+    if table is None:
+        return group
+    headers = [_section_text(cell) for cell in table.find_all("th")]
+    records = []
+    seen = set()
+    for row in table.find_all("tr"):
+        cells = row.find_all("td", recursive=False)
+        if len(cells) < 3 or (match_id and str(row.get("fid", "")) == match_id):
+            continue
+        date_match = re.fullmatch(r"(\d{2}|\d{4})[-/](\d{1,2})[-/](\d{1,2})", _section_text(cells[1]))
+        if not date_match:
+            continue
+        year, month, day = map(int, date_match.groups())
+        try:
+            date = datetime(year + 2000 if year < 100 else year, month, day).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+        if date >= cutoff:
+            continue
+        home_node, away_node = cells[2].select_one(".dz-l"), cells[2].select_one(".dz-r")
+        home = re.sub(r"\[[^\]]*\]", "", _section_text(home_node)).strip()
+        away = re.sub(r"\[[^\]]*\]", "", _section_text(away_node)).strip()
+        score_node = cells[2].find("em")
+        score = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", _section_text(score_node))
+        if not home or not away or not score or team not in (home, away):
+            continue
+        if (venue == "home" and home != team) or (venue == "away" and away != team):
+            continue
+        identity = (date, home, away)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        values = {header: _section_text(cells[index]) for index, header in enumerate(headers) if index < len(cells)}
+        handicap = values.get("盘口", "")
+        if not handicap:
+            line_node = row.select_one(".table_pl_center")
+            line_text = _section_text(line_node)
+            if line_text:
+                line = _handicap_line_to_float(line_text)
+                handicap = f"{-line:g}" if line or line_text == "平手" else line_text
+        half = re.fullmatch(r"(\d+)\s*[-:]\s*(\d+)", values.get("半场", ""))
+        home_goals, away_goals = map(int, score.groups())
+        goals_for, goals_against = (home_goals, away_goals) if home == team else (away_goals, home_goals)
+        records.append({
+            "competition": _section_text(cells[0]), "date": date,
+            "home_team": home, "away_team": away, "score": f"{home_goals}-{away_goals}",
+            "handicap": "" if handicap in {"-", "--"} else handicap,
+            "half_time": "-".join(half.groups()) if half else "",
+            "result": "胜" if goals_for > goals_against else "负" if goals_for < goals_against else "平",
+            "handicap_result": values.get("盘路", "") if values.get("盘路", "") in {"赢", "输", "走", "走水", "赢半", "输半"} else "",
+            "over_under": values.get("大小", "") if values.get("大小", "") in {"大", "小", "走", "走水", "大半", "小半"} else "",
+        })
+    records.sort(key=lambda record: record["date"], reverse=True)
+    group["records"] = records[:10]
+    if group["records"]:
+        wins = sum(record["result"] == "胜" for record in group["records"])
+        draws = sum(record["result"] == "平" for record in group["records"])
+        goals_for = goals_against = 0
+        for record in group["records"]:
+            home_goals, away_goals = map(int, record["score"].split("-"))
+            scored, conceded = (home_goals, away_goals) if record["home_team"] == team else (away_goals, home_goals)
+            goals_for += scored
+            goals_against += conceded
+        count = len(group["records"])
+        group["summary"] = {
+            "count": count, "wins": wins, "draws": draws, "losses": count - wins - draws,
+            "goals_for": goals_for, "goals_against": goals_against,
+            "goal_difference": goals_for - goals_against, "win_rate": round(wins / count * 100, 1),
+        }
+    return group
+
+
+def extract_recent_form_details(html: str, match: Mapping[str, Any]) -> dict[str, Any]:
+    """Collect completed pre-kickoff records; keep unavailable fields empty."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    kickoff_at = str(_field_value(match, "kickoff_at", "") or "")
+    try:
+        cutoff = datetime.fromisoformat(kickoff_at).strftime("%Y-%m-%d")
+    except ValueError:
+        cutoff = ""
+    groups = (
+        ("home_recent", "team_zhanji1_1", "home_team", "all"),
+        ("away_recent", "team_zhanji1_0", "away_team", "all"),
+        ("home_home", "team_zhanji2_1", "home_team", "home"),
+        ("away_away", "team_zhanji2_0", "away_team", "away"),
+    )
+    details = {}
+    for key, section_id, team_field, venue in groups:
+        group = _extract_recent_form_group(
+            soup.find(id=section_id), str(_field_value(match, team_field, "") or ""),
+            venue, cutoff, str(_field_value(match, "match_id", "") or ""),
+        )
+        group["source"] = str(_field_value(match, "shuju_url", "") or "500.com/shuju") + "#" + section_id
+        details[key] = group
+    return details
+
+
 def extract_home_away_form(html: str) -> str:
     soup = BeautifulSoup(html or "", "html.parser")
     standings = soup.find(id="shuju-standings")
@@ -2925,6 +3036,9 @@ def _repair_prematch_500_dimension_fields(
                 "home_away_form": extract_home_away_form(html),
                 "head_to_head_summary": extract_h2h(html),
             }
+            analysis["recent_form_details"] = json.dumps(
+                extract_recent_form_details(html, {**dict(match), "kickoff_at": kickoff_at}), ensure_ascii=False,
+            )
             for field in fields:
                 value = values[field]
                 valid = bool(value) and not any(token in value for token in COLLECTION_PLACEHOLDER_TEXTS)
@@ -2958,6 +3072,7 @@ def _repair_prematch_500_dimension_fields(
 
 
 @serialized_match_operation
+@collection_browser_session(_browser_state_file)
 def collect_match(
     match_id: str, progress_callback=None, *, fast_mode: bool = False,
     defer_feature_snapshot: bool = False, page_cache: dict | None = None,
@@ -3170,6 +3285,9 @@ def collect_match(
         "recent_form_home": recent_home,
         "recent_form_away": recent_away,
         "home_away_form": extract_home_away_form(shuju_html),
+        "recent_form_details": json.dumps(
+            extract_recent_form_details(shuju_html, {**dict(match), "kickoff_at": kickoff_at}), ensure_ascii=False,
+        ),
         "head_to_head_summary": h2h_summary,
         "injury_or_lineup_notes": lineup_notes,
         "motivation_or_schedule_notes": extract_motivation(match, h2h_summary),
@@ -3507,6 +3625,7 @@ def collect_match(
 
 
 @serialized_match_operation
+@collection_browser_session(_browser_state_file)
 def collect_match_with_auto_retry(
     match_id: str,
     *,
@@ -3607,6 +3726,7 @@ def _save_collection_feature_snapshot(match, analysis, page_cache, lineup_data=N
 
 
 @serialized_match_operation
+@collection_browser_session(_browser_state_file)
 def _collect_match_fast_then_retry_if_incomplete(
     match_id: str,
     progress_callback=None,
@@ -3969,6 +4089,12 @@ def build_sections(row: sqlite3.Row | None) -> list[dict]:
         return []
 
     data = dict(row)
+    try:
+        recent_form_details = json.loads(data.get("recent_form_details", "") or "{}")
+    except (TypeError, ValueError):
+        recent_form_details = {}
+    if not isinstance(recent_form_details, dict):
+        recent_form_details = {}
     sections = []
     section_variants = {
         "维度一：基础实力": "comparison",
@@ -4002,6 +4128,7 @@ def build_sections(row: sqlite3.Row | None) -> list[dict]:
                 "title": title,
                 "variant": section_variants.get(title, "kv-table"),
                 "items": items,
+                "recent_form_details": recent_form_details if title == "维度一：基础实力" else {},
                 "source_notes_summary": build_source_notes_summary(data)
                 if title == "来源与备注"
                 else None,

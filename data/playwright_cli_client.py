@@ -7,7 +7,9 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -293,7 +295,8 @@ class PlaywrightCliBrowser:
         self._run(*args)
         self._is_open = True
         if state_file and Path(state_file).exists():
-            self._run("state-load", state_file)
+            with _STATE_FILE_LOCK:
+                self._run("state-load", state_file)
             self._run("goto", url)
 
     def _navigate(self, url: str) -> None:
@@ -379,10 +382,14 @@ class PlaywrightCliBrowser:
         self.goto(url)
         html = self._document_html(url)
         html = self._wait_for_security_verification(url, html)
-        if self._settings.state_file:
+        scope = _COLLECTION_BROWSER.get()
+        if scope is not None and _is_500_url(url) and is_security_interstitial_html(html):
+            raise RuntimeError(f"500 页面命中安全验证或硬拦截：{url}")
+        if self._settings.state_file and (scope is None or _is_500_url(url)):
             state_path = Path(self._settings.state_file)
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            self._run("state-save", str(state_path))
+            with _STATE_FILE_LOCK:
+                self._run("state-save", str(state_path))
 
         title = self.title()
 
@@ -394,6 +401,9 @@ class PlaywrightCliBrowser:
         return html
 
     def close(self) -> None:
+        scope = _COLLECTION_BROWSER.get()
+        if scope is not None and scope["browser"] is self:
+            return
         if not self._is_open:
             return
         try:
@@ -405,8 +415,35 @@ class PlaywrightCliBrowser:
 
 
 _BROWSER_LOCK = threading.Lock()
+_STATE_FILE_LOCK = threading.Lock()
 _BROWSER: PlaywrightCliBrowser | None = None
 _STATE_BROWSERS: dict[str, PlaywrightCliBrowser] = {}
+_COLLECTION_BROWSER: ContextVar[dict | None] = ContextVar("collection_browser", default=None)
+
+
+@contextmanager
+def collection_browser_session(state_file_factory):
+    """Keep one lazy browser for a collection and close it on every exit."""
+    if _COLLECTION_BROWSER.get() is not None:
+        yield
+        return
+    scope = {"browser": None, "state_file": state_file_factory()}
+    token = _COLLECTION_BROWSER.set(scope)
+    try:
+        yield
+    finally:
+        _COLLECTION_BROWSER.reset(token)
+        if scope["browser"] is not None:
+            scope["browser"].close()
+
+
+def reuse_playwright_browser(factory, settings: PlaywrightCliSettings) -> PlaywrightCliBrowser:
+    scope = _COLLECTION_BROWSER.get()
+    if scope is None:
+        return factory(settings)
+    if scope["browser"] is None:
+        scope["browser"] = factory(replace(settings, state_file=scope["state_file"]))
+    return scope["browser"]
 
 
 def _fetch_playwright_html_with_recovery(
@@ -417,6 +454,8 @@ def _fetch_playwright_html_with_recovery(
     except RuntimeError as exc:
         if not _is_500_url(url) or "安全验证" not in str(exc):
             raise
+        if _COLLECTION_BROWSER.get() is not None:
+            raise
         try:
             return fetch_html_via_opencli_connected_chrome(url)
         except Exception as opencli_exc:  # noqa: BLE001
@@ -425,6 +464,8 @@ def _fetch_playwright_html_with_recovery(
             ) from opencli_exc
 
     if _is_500_url(url) and is_security_interstitial_html(html):
+        if _COLLECTION_BROWSER.get() is not None:
+            raise RuntimeError(f"500 页面命中安全验证或硬拦截：{url}")
         try:
             return fetch_html_via_opencli_connected_chrome(url)
         except Exception as opencli_exc:  # noqa: BLE001
@@ -437,6 +478,11 @@ def _fetch_playwright_html_with_recovery(
 
 def fetch_html_via_playwright_cli(url: str, *, state_file: str | None = None) -> str:
     global _BROWSER
+    if _COLLECTION_BROWSER.get() is not None:
+        browser = reuse_playwright_browser(
+            PlaywrightCliBrowser, PlaywrightCliSettings.from_env(state_file=state_file)
+        )
+        return _fetch_playwright_html_with_recovery(browser, url)
     with _BROWSER_LOCK:
         if state_file:
             state_key = str(Path(state_file).expanduser().resolve())

@@ -376,6 +376,75 @@ class PredictionModelIsolationTests(unittest.TestCase):
 
 
 class OverUnderModelIsolationTests(unittest.TestCase):
+    def test_recent_form_details_do_not_change_other_review_model_inputs(self) -> None:
+        from test_over_under_prediction import match_data
+
+        row = match_data()
+        altered = {**row, "recent_form_details": '{"home_recent":{"records":[{"score":"8-0"}]}}'}
+        original = pe.collection_service.collected_match_data(row)
+        added = pe.collection_service.collected_match_data(altered)
+        self.assertEqual(original, added)
+        self.assertEqual(pe._build_review_model_prediction_prompt(original),
+                         pe._build_review_model_prediction_prompt(added))
+
+    def test_recent_form_details_extend_only_handicap_review_request(self) -> None:
+        import json
+        import os
+        from test_over_under_prediction import match_data
+
+        row = match_data()
+        details = {
+            key: {
+                "team": team,
+                "records": [{"date": "2026-12-25", "home_team": "Alpha", "away_team": "Beta",
+                             "score": "2-1", "half_time": "1-0", "handicap": "-0.25",
+                             "result": "胜", "handicap_result": "赢", "over_under": "大"}],
+                "summary": {"count": 1, "goals_for": 2, "goals_against": 1},
+            }
+            for key, team in (("home_recent", "Alpha"), ("away_recent", "Beta"),
+                              ("home_home", "Alpha"), ("away_away", "Beta"))
+        }
+        detailed_row = {**row, "recent_form_details": json.dumps(details, ensure_ascii=False)}
+        forbidden = {field: "DO_NOT_SEND" for field in (
+            "actual_result", "actual_score", "final_home_prob", "algo_recommended_outcome",
+            "recommendation", "recommended_outcome", "handicap_recommended_side",
+            "predicted_score", "score_candidates", "lambda_home",
+        )}
+        messages = []
+        with (
+            patch.dict(os.environ, {"COLLECTION_BASE_URL": "https://example.test",
+                                   "COLLECTION_APIKEY": "test-key", "COLLECTION_MODEL": "test-model",
+                                   "LLM_REVIEW_ENABLED": "true"}),
+            patch("prediction_engine.run_quant_model", side_effect=AssertionError("outcome leaked")),
+            patch("prediction_engine.run_handicap_goal_model", side_effect=AssertionError("handicap leaked")),
+            patch("prediction_engine.run_score_quant_model", side_effect=AssertionError("score leaked")),
+        ):
+            for code, data in zip((3, 1, 0), (row, detailed_row, {**detailed_row, **forbidden})):
+                with patch("prediction_engine._request_review_response", side_effect=[
+                    {"content": json.dumps({"wdl": code, "reason": f"WDL_OUTPUT_{code}"})},
+                    {"content": '{"handicap_side":"away","reason":"客队盘口更优"}'},
+                ]) as request:
+                    result = pe.run_review_model_prediction(data, prediction_at="2026-12-26 12:00:00")
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual(result["handicap_recommended_side"], "away")
+                messages.append([call.kwargs["messages"] for call in request.call_args_list])
+
+        self.assertEqual(messages[0][0], messages[1][0])
+        self.assertEqual(messages[1][0], messages[2][0])
+        self.assertNotIn("recent_form_details", json.dumps(messages[1][0]))
+        self.assertNotEqual(messages[0][1], messages[1][1])
+        self.assertEqual(messages[1][1], messages[2][1])
+        for pair in messages:
+            for task_messages in pair:
+                prompt = json.dumps(task_messages, ensure_ascii=False)
+                self.assertNotIn("DO_NOT_SEND", prompt)
+                for field in forbidden:
+                    self.assertNotIn(f'"{field}"', prompt)
+            self.assertNotIn("WDL_OUTPUT", json.dumps(pair[1]))
+        for pair in messages[1:]:
+            payload = json.loads(pair[1][1]["content"].partition("赛事采集数据：")[2])
+            self.assertEqual(payload["recent_form_details"], details)
+
     def test_over_under_is_unchanged_when_other_predictions_are_perturbed(self) -> None:
         import os
         from test_over_under_prediction import match_data

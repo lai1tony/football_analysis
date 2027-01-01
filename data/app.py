@@ -65,7 +65,7 @@ from asian_handicap_math import settlement_state
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20261231-04"
+APP_VERSION = "Ver20270102-02"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 

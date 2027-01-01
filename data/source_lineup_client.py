@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 from bs4 import BeautifulSoup
 
-from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings
+from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings, reuse_playwright_browser
 
 
 SEARCH_LINKS_JS = (
@@ -1131,7 +1131,7 @@ def supplement_injury_or_lineup_notes(
     else:
         remarks.append("Lineup probe: no 500.com team ids found; using listed team names")
 
-    browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+    browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     try:
         match_url, engine = discover_flashscore_match_url(
             browser,

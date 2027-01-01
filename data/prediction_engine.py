@@ -3890,6 +3890,17 @@ def _build_review_model_handicap_prompt(collected_data: Mapping[str, Any]) -> st
         "赢球、实力更强或主观赛果倾向不能直接当作赢盘依据。\n"
         "必须以 handicap_settlement_quote 的公司及即时盘口作为本场结算基准，"
         "理由中的方向、公司、门槛和结算情景须一致；其他公司报价仅用于检验分歧。\n"
+        "维度一 recent_form_details 含双方近期 home_recent/away_recent、主队主场 home_home、"
+        "客队客场 away_away 四组。核对日期、赛事、对手和实际有效场次，比较近5场与最近10场的"
+        "进失球、净胜球及对应主客场攻守，再检验这些差异能否覆盖本场结算盘口门槛。\n"
+        "score/half_time 按该场主客顺序记录，result/handicap_result 按组内 team 视角记录；"
+        "历史 handicap 为该场主队视角，负值表示主队让球，正值表示主队受让。"
+        "历史盘路只代表原盘口下的结果，不能当作本场 handicap_settlement_quote 下的赢盘率，"
+        "不能仅凭连续胜负或赢盘选方向；缺少历史盘口或水位时，不倒推缺失值或收益。\n"
+        "近期与主客场可能包含同一比赛，明细与摘要也是同一证据，不重复加权；"
+        "结合已提供的对手实力区分联赛、杯赛和友谊赛，未知对手强弱不得猜测。"
+        "杯赛比分口径不明时说明加时或点球风险，不直接当作90分钟净胜球依据；"
+        "明细缺失时沿用摘要并说明粒度不足，不补造逐场数据。\n"
         "核对 elo_home、elo_away 的实力评级、排名、积分、净胜球；积分榜描述仅为实力代理。"
         "场次已知时比较积分效率，不直接比较不同联赛或场次的原始积分。"
         "结合近期及主客场攻守、进失球、已有 xG、身价、伤停阵容、赛程，"
@@ -4033,6 +4044,15 @@ def run_review_model_prediction(
     if historical_analysis:
         collected_data["analysis_context"] = "赛后复盘：使用赛后采集资料，仅作分析，不作为赛前预测或执行依据。"
 
+    handicap_data = dict(collected_data)
+    details = _row_field(row, "recent_form_details", "")
+    try:
+        details = json.loads(details) if isinstance(details, str) else details
+    except (TypeError, ValueError):
+        details = None
+    if isinstance(details, Mapping) and details:
+        handicap_data["recent_form_details"] = dict(details)
+
     try:
         outcome_messages = _build_openai_messages(
             "你只负责足球胜平负独立预测，仅根据提供的采集数据判断赛果。",
@@ -4040,7 +4060,7 @@ def run_review_model_prediction(
         )
         handicap_messages = _build_openai_messages(
             "你只负责亚洲让球盘独立预测，仅根据提供的采集数据和盘口判断赢盘方。",
-            _build_review_model_handicap_prompt(collected_data),
+            _build_review_model_handicap_prompt(handicap_data),
         )
         outcome_response = _request_review_response(
             base_url,
@@ -4099,13 +4119,24 @@ def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> 
         "仅依据下列全部采集数据独立预测全场大小球：常规时间含伤停补时的两队总进球，"
         "不含加时赛和点球大战。不得引用或猜测未提供数据、补充球员/战术/天气/战意消息，"
         "或借用其他模型结论。\n"
-        "分别评估主队进攻对客队防守、客队进攻对主队防守，结合近期及主客场进失球、"
-        "已有 xG 与实际进球差异，判断总进球范围。核对实力、排名、积分、身价对攻守差距的影响；"
+        "维度一 recent_form_details 分为双方近期 home_recent/away_recent、"
+        "主队主场 home_home、客队客场 away_away 四组。按日期检查逐场赛事、对手、主客身份、"
+        "全场比分、半场比分及实际有效场次；用进失球、场均总进球、零封和双方进球分布，"
+        "比较近5场与较长近期样本的变化，再对照本场对应主客场样本。"
+        "score/half_time 按该场主客队顺序，result/handicap_result 按该组 team 视角；"
+        "历史 handicap 是该场主队视角亚洲让球值，负为主队让球、正为主队受让，不是大小球门槛。"
+        "杯赛、友谊赛与联赛、不同对手强弱分别解释，样本不足降低依据强度。"
+        "历史杯赛比分口径不明时说明加时或点球风险，不能直接当作90分钟总进球依据。\n"
+        "分别评估主队进攻对客队防守、客队进攻对主队防守，结合上述逐场攻守与已有 xG，"
+        "检验实际进球波动，判断总进球范围。核对实力、排名、积分、身价对攻守差距的影响；"
         "强队、积分高或一方占优不等于大球，实力接近不等于小球。"
         "积分榜描述不视为标准 Elo，不直接比较不同联赛或场次的原始积分。\n"
         "依据已提供伤停阵容、轮换、赛程、节奏判断进球影响，区分预计与确认阵容。"
         "考虑样本大小、对手强弱、时效，不让单场大比分、短期进球波动或陈旧交锋主导；"
-        "同一记录或重复来源不重复加权，不编造精确预期进球或概率。\n"
+        "近期与主客场可能包含同一比赛，明细与摘要也是同一证据，不重复加权。"
+        "历史大小仅为该场原盘口下的结果，不知道原大小球门槛时不能当作本场即时盘口的命中率；"
+        "不能从历史盘口、盘路或胜负倒推缺失大小球盘口，也不能仅凭连续大/小判定方向。"
+        "明细缺失时使用已有摘要并说明粒度不足，不补造逐场数据、精确预期进球或概率。\n"
         "必须使用 over_under_summary 各家公司真实即时盘口，逐家公司对照初盘、即时盘及大小两边水位，"
         "比较该门槛下的大球和小球机会；不得固定为2.5球、推测盘口、跨公司平均盘口或拼接水位。"
         "盘口和水位仅作市场参照，低水、热度、升降盘不能单独证明方向，不得凭报价编造庄家意图。"
@@ -4116,7 +4147,7 @@ def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> 
         "缺失为未知，不是零进球或双方相同；冲突按口径、时效、可信度取舍。"
         "选择所依据即时盘口下证据更充分的一边，不以高水回报代替判断。\n"
         "理由用简短中文说明关键攻守事实、所依据公司及真实即时大小球盘口、"
-        "总进球范围与门槛的关系、主要反证或信息缺口。\n"
+        "近期及对应主客场有效样本、总进球范围与门槛的关系、主要反证或信息缺口。\n"
         "只输出以下两字段 JSON，不加 Markdown、额外字段或分析过程，"
         "不输出胜平负、让球方向、比分或新盘口："
         '{"over_under":"over|under","reason":"简短中文大小球依据"}\n'
@@ -4144,6 +4175,13 @@ def run_review_model_over_under_prediction(
         "reason": "缺少有效赛前大小球单公司盘口，请重新采集。", "raw": "", "model_name": "",
     }
     collected_data = collection_service.collected_match_data(row)
+    details = _row_field(row, "recent_form_details", "")
+    try:
+        details = json.loads(details) if isinstance(details, str) else details
+    except (TypeError, ValueError):
+        details = None
+    if isinstance(details, Mapping) and details:
+        collected_data["recent_form_details"] = dict(details)
     quote = collection_service.parse_over_under_summary(
         collected_data.get("over_under_summary", ""), allow_historical=allow_historical,
     )

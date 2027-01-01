@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import quote_plus
 
-from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings
+from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings, reuse_playwright_browser
 from source_market_value_client import fetch_match_market_values
 from source_supplement_client import supplement_match_data
 
@@ -322,7 +322,7 @@ def _playwright_search_field(
         return "", [], ""
     owns_browser = browser is None
     if browser is None:
-        browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+        browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     try:
         for query in queries[:2]:
             browser.goto("https://www.bing.com/search?q=" + quote_plus(query))

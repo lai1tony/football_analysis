@@ -254,6 +254,8 @@ TEAM_ALIASES: dict[str, list[str]] = {
     "罗托尔": ["Rotor Volgograd"],
 
     # ============ 北欧 / 其他联赛 ============
+    "劳夫哥尔": ["Loughgall", "Loughgall FC"],
+    "拉夫格尔": ["Loughgall", "Loughgall FC"],
     "TPS土尔库": ["Turun Palloseura", "TPS Turku", "FC TPS Turku"],
     "土尔库": ["Turun Palloseura", "TPS Turku", "FC TPS Turku"],
     "查路": ["FF Jaro"],

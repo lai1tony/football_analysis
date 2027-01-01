@@ -1,0 +1,57 @@
+{% set details = section['recent_form_details'] %}
+{% set tones = {'胜': 'win', '赢': 'win', '大': 'win', '平': 'draw', '走': 'draw', '走水': 'draw', '负': 'loss', '输': 'loss', '小': 'loss'} %}
+<div class="recent-form-shell">
+  {% for heading, cards in [('近期状态', [('home_recent', '主队近期状态', 'recent_form_home'), ('away_recent', '客队近期状态', 'recent_form_away')]), ('主客场表现', [('home_home', '主队主场', 'home_away_form'), ('away_away', '客队客场', 'home_away_form')])] %}
+  <h3 class="recent-form-heading">{{ heading }}</h3>
+  <div class="recent-form-grid">
+    {% for key, label, fallback_field in cards %}
+    {% set card = details.get(key, {}) %}
+    {% set records = card.get('records', []) %}
+    <article class="recent-form-card" aria-label="{{ label }}">
+      <div class="recent-form-card-header">
+        <h4>{{ label }}{% if card.get('team') %} · {{ card['team'] }}{% endif %}</h4>
+        <span>{{ '主场' if key == 'home_home' else ('客场' if key == 'away_away' else '全部主客场') }} · 最多10场</span>
+      </div>
+      <div class="recent-form-table-scroll" tabindex="0" role="region" aria-label="{{ label }}比赛明细">
+        <table class="recent-form-table">
+          <thead><tr><th scope="col">赛事</th><th scope="col">比赛日期</th><th scope="col">主队 比分 客队</th><th scope="col">盘口</th><th scope="col">半场</th><th scope="col">赛果</th><th scope="col">盘路</th><th scope="col">大小</th></tr></thead>
+          <tbody>
+            {% for record in records %}
+            <tr>
+              <td class="recent-form-competition">{{ record.get('competition') or '-' }}</td>
+              <td>{{ record.get('date') or '-' }}</td>
+              <td class="recent-form-match"><span class="{{ 'recent-form-team' if record.get('home_team') == card.get('team') else '' }}">{{ record.get('home_team') or '-' }}</span> <strong>{{ record.get('score') or '-' }}</strong> <span class="{{ 'recent-form-team' if record.get('away_team') == card.get('team') else '' }}">{{ record.get('away_team') or '-' }}</span></td>
+              <td>{{ record.get('handicap') if record.get('handicap') not in [none, ''] else '-' }}</td>
+              <td>{{ record.get('half_time') or '-' }}</td>
+              {% for field in ['result', 'handicap_result', 'over_under'] %}
+              <td class="recent-form-{{ tones.get(record.get(field), 'unknown') }}">{{ record.get(field) or '-' }}</td>
+              {% endfor %}
+            </tr>
+            {% else %}
+            <tr><td colspan="8" class="recent-form-empty">暂无逐场明细</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if records and card.get('summary') %}
+      {% set stats = card['summary'] %}
+      <div class="recent-form-summary">
+        <div>
+          <p>{{ card.get('team') or label }}近{{ stats['count'] }}场战绩</p>
+          <div class="recent-form-statistics">
+            <span class="recent-form-win">{{ stats['wins'] }}胜</span><span class="recent-form-draw">{{ stats['draws'] }}平</span><span class="recent-form-loss">{{ stats['losses'] }}负</span>
+            <span>进球 {{ stats['goals_for'] }}</span><span>失球 {{ stats['goals_against'] }}</span><span>净胜 {{ stats['goal_difference'] }}</span>
+          </div>
+        </div>
+        <div class="recent-form-win-rate">胜率<strong>{{ '%.1f'|format(stats['win_rate']) }}%</strong></div>
+      </div>
+      {% elif not records %}
+      {% for item in section['items'] if item['field'] == fallback_field and item['value'] %}
+      <p class="recent-form-fallback">{{ item['value'] }}</p>
+      {% endfor %}
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% endfor %}
+</div>

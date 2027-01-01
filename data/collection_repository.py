@@ -548,6 +548,7 @@ def init_db() -> None:
                 recent_form_home TEXT NOT NULL DEFAULT '',
                 recent_form_away TEXT NOT NULL DEFAULT '',
                 home_away_form TEXT NOT NULL DEFAULT '',
+                recent_form_details TEXT NOT NULL DEFAULT '',
                 head_to_head_summary TEXT NOT NULL DEFAULT '',
                 injury_or_lineup_notes TEXT NOT NULL DEFAULT '',
                 motivation_or_schedule_notes TEXT NOT NULL DEFAULT '',
@@ -834,6 +835,7 @@ def init_db() -> None:
             "analyses",
             {
                 "market_value_summary": "TEXT NOT NULL DEFAULT ''",
+                "recent_form_details": "TEXT NOT NULL DEFAULT ''",
                 "asian_handicap_summary": "TEXT NOT NULL DEFAULT ''",
                 "over_under_summary": "TEXT NOT NULL DEFAULT ''",
                 "betting_ratio_summary": "TEXT NOT NULL DEFAULT ''",
@@ -1158,6 +1160,7 @@ def save_analysis(analysis: dict) -> None:
     def _operation(conn: sqlite3.Connection) -> None:
         payload = dict(analysis)
         payload.setdefault("market_value_summary", "")
+        payload.setdefault("recent_form_details", "")
         payload.setdefault("asian_handicap_summary", "")
         payload.setdefault("over_under_summary", "")
         payload.setdefault("betting_ratio_summary", "")
@@ -1166,13 +1169,13 @@ def save_analysis(analysis: dict) -> None:
             """
             INSERT INTO analyses (
                 match_id, collected_at, elo_home, elo_away, market_value_summary, recent_form_home, recent_form_away,
-                home_away_form, head_to_head_summary, injury_or_lineup_notes,
+                home_away_form, recent_form_details, head_to_head_summary, injury_or_lineup_notes,
                 motivation_or_schedule_notes, european_odds_movement_summary,
                 asian_handicap_summary, over_under_summary,
                 betting_ratio_summary, betting_heat_summary, media_source_links, collected_sources, collection_quality_summary, remarks
             ) VALUES (
                 :match_id, :collected_at, :elo_home, :elo_away, :market_value_summary, :recent_form_home, :recent_form_away,
-                :home_away_form, :head_to_head_summary, :injury_or_lineup_notes,
+                :home_away_form, :recent_form_details, :head_to_head_summary, :injury_or_lineup_notes,
                 :motivation_or_schedule_notes, :european_odds_movement_summary,
                 :asian_handicap_summary, :over_under_summary,
                 :betting_ratio_summary, :betting_heat_summary, :media_source_links, :collected_sources, :collection_quality_summary, :remarks
@@ -1185,6 +1188,7 @@ def save_analysis(analysis: dict) -> None:
                 recent_form_home=excluded.recent_form_home,
                 recent_form_away=excluded.recent_form_away,
                 home_away_form=excluded.home_away_form,
+                recent_form_details=excluded.recent_form_details,
                 head_to_head_summary=excluded.head_to_head_summary,
                 injury_or_lineup_notes=excluded.injury_or_lineup_notes,
                 motivation_or_schedule_notes=excluded.motivation_or_schedule_notes,
@@ -1624,6 +1628,7 @@ def get_match_analysis(match_id: str) -> sqlite3.Row | None:
                 m.actual_result, m.actual_score, m.result_status, m.result_source_url, m.result_synced_at,
                 a.collected_at, a.elo_home, a.elo_away, a.recent_form_home, a.recent_form_away,
                 a.market_value_summary,
+                a.recent_form_details,
                 a.home_away_form, a.head_to_head_summary, a.injury_or_lineup_notes,
                 a.motivation_or_schedule_notes, a.european_odds_movement_summary,
                 a.asian_handicap_summary,

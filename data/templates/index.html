@@ -930,8 +930,10 @@
           </div>
         </div>
         {% else %}
+        {% set show_recent_details = section['variant'] == 'comparison' and section.get('recent_form_details') %}
         <div class="kv-table kv-table-{{ section['variant'] }}">
           {% for item in section['items'] %}
+          {% if not show_recent_details or item['field'] not in ['recent_form_home', 'recent_form_away', 'home_away_form'] %}
           <div class="kv-row">
             <div class="kv-key">{{ item['label'] }}</div>
             <div class="kv-value {% if item['field'] in ['source_match_url', 'shuju_url', 'ouzhi_url', 'touzhu_url', 'media_source_links'] %}is-links{% endif %}">
@@ -948,8 +950,10 @@
               {% endif %}
             </div>
           </div>
+          {% endif %}
           {% endfor %}
         </div>
+        {% if show_recent_details %}{% include 'recent_form_tables.html' %}{% endif %}
         {% endif %}
       </section>
       {% endfor %}

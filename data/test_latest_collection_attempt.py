@@ -36,7 +36,7 @@ class LatestCollectionAttemptTests(TemporaryDatabaseTestCase):
                 for table in tables
             }
 
-        def fail_fetch(_urls):
+        def fail_fetch(_urls, **_kwargs):
             current = repository.get_match_analysis("M1")
             self.assertEqual(current["elo_home"], "")
             self.assertEqual(current["market_value_summary"], "")

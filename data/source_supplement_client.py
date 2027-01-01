@@ -26,7 +26,7 @@ from urllib.parse import quote_plus
 
 from bs4 import BeautifulSoup
 
-from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings
+from playwright_cli_client import PlaywrightCliBrowser, PlaywrightCliSettings, reuse_playwright_browser
 from source_lineup_client import _fallback_injury_or_lineup_notes, infer_match_date
 from source_market_value_client import fetch_match_market_values
 from source_understat_client import load_league_xg, lookup_team_in_league
@@ -442,7 +442,7 @@ def supplement_from_flashscore(
         return result
 
     try:
-        browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+        browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     except Exception as exc:
         result["error"] = f"playwright-cli 不可用：{exc}"
         return result
@@ -925,7 +925,7 @@ def supplement_from_soccerway(
     }
 
     try:
-        browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+        browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     except Exception as exc:
         result["error"] = f"playwright-cli 不可用：{exc}"
         return result
@@ -1123,7 +1123,7 @@ def supplement_from_web_search(
     }
 
     try:
-        browser = PlaywrightCliBrowser(PlaywrightCliSettings.from_env())
+        browser = reuse_playwright_browser(PlaywrightCliBrowser, PlaywrightCliSettings.from_env())
     except Exception as exc:
         result["error"] = f"playwright-cli 不可用：{exc}"
         return result
