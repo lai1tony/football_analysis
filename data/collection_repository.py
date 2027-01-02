@@ -19,6 +19,7 @@ T = TypeVar("T")
 _MATCH_OPERATION_LOCKS: dict[str, Any] = {}
 _MATCH_OPERATION_LOCKS_GUARD = Lock()
 HISTORICAL_SETTLEMENT_ACTIVE = ContextVar("historical_settlement_active", default=False)
+BATCH_PREDICTION_ACTIVE = ContextVar("batch_prediction_active", default=False)
 _HISTORICAL_DATABASE_LOCK = RLock()
 _ACTIVE_RW_PATH: Path | None = None
 DEFAULT_ISSUE_RETENTION_COUNT = 90
@@ -232,10 +233,14 @@ def _recovery_message() -> str:
     )
 
 
+def in_parallel_match_batch() -> bool:
+    return HISTORICAL_SETTLEMENT_ACTIVE.get() or BATCH_PREDICTION_ACTIVE.get()
+
+
 def _serialize_historical_database_operation(operation):
     @wraps(operation)
     def _run(*args, **kwargs):
-        if HISTORICAL_SETTLEMENT_ACTIVE.get():
+        if in_parallel_match_batch():
             with _HISTORICAL_DATABASE_LOCK:
                 return operation(*args, **kwargs)
         return operation(*args, **kwargs)
@@ -354,6 +359,7 @@ def serialized_match_operation(operation: Callable[..., T]) -> Callable[..., T]:
 
 
 def _delete_prediction_state(conn: sqlite3.Connection, match_id: str) -> int:
+    conn.execute("UPDATE matches SET aborted_prediction_market = '' WHERE match_id = ? AND aborted_prediction_market <> ''", (match_id,))
     for table, column in (("feedback_logs", "prediction_run_id"), ("issue_top_picks", "run_id")):
         conn.execute(
             f"DELETE FROM {table} WHERE match_id = ? OR {column} IN "
@@ -368,6 +374,13 @@ def _delete_prediction_state(conn: sqlite3.Connection, match_id: str) -> int:
 @serialized_match_operation
 def clear_prediction_runs(match_id: str) -> int:
     return _run_write(lambda conn: _delete_prediction_state(conn, str(match_id)))
+
+
+def record_aborted_prediction(match_id: str, market: str) -> None:
+    # Full predictions stop at the first failed market, before a run exists.
+    _run_write(lambda conn: conn.execute(
+        "UPDATE matches SET aborted_prediction_market = ? WHERE match_id = ?", (market, match_id),
+    ))
 
 
 def _dedup_feedback_logs_inplace(conn: sqlite3.Connection) -> int:
@@ -828,6 +841,7 @@ def init_db() -> None:
                 "result_synced_at": "TEXT NOT NULL DEFAULT ''",
                 "yazhi_url": "TEXT NOT NULL DEFAULT ''",
                 "kickoff_at": "TEXT NOT NULL DEFAULT ''",
+                "aborted_prediction_market": "TEXT NOT NULL DEFAULT ''",
             },
         )
         _ensure_columns(
@@ -896,6 +910,11 @@ def init_db() -> None:
                 "over_under_prediction_reason": "TEXT NOT NULL DEFAULT ''",
                 "over_under_prediction_raw": "TEXT NOT NULL DEFAULT ''",
                 "over_under_prediction_model_name": "TEXT NOT NULL DEFAULT ''",
+                "over_under_predicted_at": "TEXT NOT NULL DEFAULT ''",
+                "over_under_post_match": "INTEGER NOT NULL DEFAULT 0",
+                "handicap_predicted_at": "TEXT NOT NULL DEFAULT ''",
+                "handicap_post_match": "INTEGER NOT NULL DEFAULT 0",
+                "handicap_prediction_model_name": "TEXT NOT NULL DEFAULT ''",
                 "quant_score_candidates": "TEXT NOT NULL DEFAULT ''",
                 "handicap_recommendation": "TEXT NOT NULL DEFAULT ''",
                 "handicap_recommended_side": "TEXT NOT NULL DEFAULT ''",
@@ -1892,6 +1911,56 @@ def save_prediction_run(run: dict) -> int:
     return _run_write(_operation)
 
 
+def save_market_prediction(
+    match_id: str, issue: str, created_at: str, version: str, market: str, fields: dict,
+) -> int:
+    # The full-run save deletes feedback and issue picks. A single market owns only these columns.
+    columns = {
+        "handicap": (
+            "handicap_recommended_side", "handicap_reason", "handicap_line", "handicap_initial_line",
+            "handicap_home_odds", "handicap_away_odds", "handicap_initial_home_odds",
+            "handicap_initial_away_odds", "handicap_prediction_model_name", "handicap_predicted_at",
+            "handicap_post_match", "llm_review_raw", "llm_summary",
+        ),
+        "over_under": (
+            "over_under_line", "over_under_prediction", "over_under_prediction_status",
+            "over_under_prediction_reason", "over_under_prediction_raw", "over_under_prediction_model_name",
+            "over_under_predicted_at", "over_under_post_match",
+        ),
+    }[market] + ("final_report",)
+
+    def _operation(conn: sqlite3.Connection) -> int:
+        conn.execute(
+            f"""
+            INSERT INTO prediction_runs (
+                match_id, issue, created_at, strategy_version, handicap_strategy_version,
+                effective_action_source, recommendation, effective_recommendation,
+                handicap_recommendation, manual_review_status, {', '.join(columns)}
+            ) VALUES (?, ?, ?, ?, ?, 'review_model', '观望', '观望', '观望', 'not_required',
+                      {', '.join('?' for _ in columns)})
+            ON CONFLICT(match_id) DO UPDATE SET
+                {', '.join(f'{key}=excluded.{key}' for key in columns)}
+            """,
+            (match_id, issue, created_at, version, version, *(fields[key] for key in columns)),
+        )
+        run_id = conn.execute(
+            "SELECT run_id FROM prediction_runs WHERE match_id = ?", (match_id,),
+        ).fetchone()[0]
+        if market == "handicap":
+            conn.execute(
+                "UPDATE matches SET aborted_prediction_market = '' WHERE match_id = ? AND aborted_prediction_market = 'handicap'",
+                (match_id,),
+            )
+            conn.execute(
+                """UPDATE feedback_logs SET handicap_actual_result = '', handicap_settlement_state = '',
+                       handicap_hit = 0, handicap_roi_delta = 0 WHERE prediction_run_id = ?""",
+                (run_id,),
+            )
+        return run_id
+
+    return _run_write(_operation)
+
+
 def get_prediction_run(run_id: int) -> sqlite3.Row | None:
     return _run_read(
         lambda conn: conn.execute(
@@ -2849,11 +2918,17 @@ def get_feedback_summary(
         if include_historical_review:
             review_filters = ["((" + " AND ".join(review_filters) + ") OR " + historical_filter + ")"]
         review_filters.extend(filters)
-        review_query = """
+        review_from = """
+            FROM feedback_logs f
+            JOIN prediction_runs p ON p.run_id = f.prediction_run_id
+            WHERE """
+        wdl_query = """
             SELECT
                 COUNT(*) AS review_model_matches,
-                IFNULL(SUM(CASE WHEN f.hit_recommendation = 1 THEN 1 ELSE 0 END), 0)
-                    AS review_model_wdl_hits,
+                COUNT(CASE WHEN f.hit_recommendation = 1 THEN 1 END) AS review_model_wdl_hits
+        """ + review_from + "p.recommended_outcome IN ('home', 'draw', 'away') AND "
+        handicap_query = """
+            SELECT
                 IFNULL(SUM(CASE
                     WHEN p.handicap_recommended_side IN ('home', 'away')
                          AND f.handicap_settlement_state IN (
@@ -2871,22 +2946,25 @@ def get_feedback_summary(
                          AND f.handicap_settlement_state = 'push'
                     THEN 1 ELSE 0
                 END), 0) AS review_model_handicap_pushes
-            FROM feedback_logs f
-            JOIN prediction_runs p ON p.run_id = f.prediction_run_id
-            WHERE """
-        review_row = conn.execute(
-            review_query + "\n              AND ".join(review_filters),
-            tuple(params),
-        ).fetchone()
-        historical_row = conn.execute(
-            review_query + "\n              AND ".join([historical_filter, *filters]),
-            tuple(params),
-        ).fetchone()
+        """ + review_from
+        review_row = conn.execute(wdl_query + " AND ".join(review_filters), params).fetchone()
+        historical_row = conn.execute(wdl_query + " AND ".join([historical_filter, *filters]), params).fetchone()
+        def market_filters(market: str, historical: bool) -> list[str]:
+            if historical:
+                return [f"({historical_filter} OR p.{market}_post_match = 1)", *filters]
+            if include_historical_review:
+                return review_filters
+            return [*review_filters, f"p.{market}_post_match = 0"]
+
+        review_row = dict(review_row)
+        historical_row = dict(historical_row)
         over_under_counts = {}
-        for prefix, totals_filters in (
-            ("review_model", review_filters),
-            ("historical_review", [historical_filter, *filters]),
-        ):
+        for prefix, counts_row in (("review_model", review_row), ("historical_review", historical_row)):
+            historical = prefix == "historical_review"
+            counts_row.update(conn.execute(
+                handicap_query + " AND ".join(market_filters("handicap", historical)), params,
+            ).fetchone())
+            totals_filters = market_filters("over_under", historical)
             over_under_rows = conn.execute(
                 """
                 SELECT p.over_under_line, p.over_under_prediction, f.actual_score

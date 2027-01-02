@@ -841,7 +841,7 @@ def rerun_summary_review(
     }
 
 
-def get_collection_failure_reason(data: Mapping[str, Any] | None) -> str:
+def get_collection_failure_reason(data: Mapping[str, Any] | None, *, require_handicap: bool = True) -> str:
     if data is None:
         return "未找到对赛采集记录"
     if not normalize_text(str(_field_value(data, "collected_at", "") or "")):
@@ -850,6 +850,8 @@ def get_collection_failure_reason(data: Mapping[str, Any] | None) -> str:
     # Summary-model availability is review metadata; only missing collected dimensions block prediction.
     has_payload = has_required_dimension_payload(data)
     missing = get_missing_required_dimensions(data) if has_payload else []
+    if not require_handicap and missing_dimension_fields(missing) == [ASIAN_HANDICAP_REQUIRED_FIELD]:
+        missing = []
     remarks = str(_field_value(data, "remarks", "") or "")
     for line in split_lines(remarks):
         if line.startswith(
@@ -1754,12 +1756,18 @@ def extract_recent_forms(html: str) -> tuple[str, str]:
     )
 
 
-def _extract_recent_form_group(section, team: str, venue: str, cutoff: str, match_id: str) -> dict:
+def _extract_recent_form_group(
+    section, team: str, venue: str, cutoff: str, match_id: str, page_team: str = "",
+) -> dict:
     group = {"team": team, "venue": venue, "records": [], "summary": {}}
     if section is None or not cutoff:
         return group
     source_team = _section_text(section.select_one(".team_name")) or team
-    if not team or not set(resolve_team_aliases(team)).intersection(resolve_team_aliases(source_team)):
+    page_team_matches = bool(page_team and source_team == page_team)
+    if not team or not (
+        page_team_matches
+        or set(resolve_team_aliases(team)).intersection(resolve_team_aliases(source_team))
+    ):
         group["note"] = "页面球队与本场球队不匹配，未使用逐场数据"
         return group
     team = source_team
@@ -1840,6 +1848,24 @@ def _extract_recent_form_group(section, team: str, venue: str, cutoff: str, matc
 def extract_recent_form_details(html: str, match: Mapping[str, Any]) -> dict[str, Any]:
     """Collect completed pre-kickoff records; keep unavailable fields empty."""
     soup = BeautifulSoup(html or "", "html.parser")
+    match_id = str(_field_value(match, "match_id", "") or "")
+    page_teams = ("", "")
+    if match_id:
+        for section_id in ("team_zhanji1_1", "team_zhanji1_0"):
+            section = soup.find(id=section_id)
+            table = section.find("table") if section is not None else None
+            first_row = (
+                next((row for row in table.find_all("tr") if row.find_all("td", recursive=False)), None)
+                if table is not None else None
+            )
+            if first_row is None or str(first_row.get("fid", "")) != match_id:
+                continue
+            home_node, away_node = first_row.select_one(".dz-l"), first_row.select_one(".dz-r")
+            home = re.sub(r"\[[^\]]*\]", "", _section_text(home_node)).strip()
+            away = re.sub(r"\[[^\]]*\]", "", _section_text(away_node)).strip()
+            if home and away:
+                page_teams = (home, away)
+                break
     kickoff_at = str(_field_value(match, "kickoff_at", "") or "")
     try:
         cutoff = datetime.fromisoformat(kickoff_at).strftime("%Y-%m-%d")
@@ -1853,9 +1879,10 @@ def extract_recent_form_details(html: str, match: Mapping[str, Any]) -> dict[str
     )
     details = {}
     for key, section_id, team_field, venue in groups:
+        page_team = page_teams[0 if team_field == "home_team" else 1]
         group = _extract_recent_form_group(
             soup.find(id=section_id), str(_field_value(match, team_field, "") or ""),
-            venue, cutoff, str(_field_value(match, "match_id", "") or ""),
+            venue, cutoff, match_id, page_team,
         )
         group["source"] = str(_field_value(match, "shuju_url", "") or "500.com/shuju") + "#" + section_id
         details[key] = group
@@ -2257,8 +2284,10 @@ def _format_asian_handicap_summary(
     captured_at: str = "",
 ) -> str:
     valid_quotes = []
+    page_quotes = []
     for quote in quotes:
-        if not _is_executable_bookmaker(str(quote.get("bookmaker") or "")):
+        bookmaker = str(quote.get("bookmaker") or "").strip()
+        if not bookmaker:
             continue
         try:
             values = {
@@ -2281,18 +2310,25 @@ def _format_asian_handicap_summary(
             continue
         if not all(format_handicap_magnitude(values[key]) for key in ("initial_line", "current_line")):
             continue
-        valid_quotes.append({**quote, **values})
+        bookmaker_id = str(quote.get("bookmaker_id") or "")
+        if _is_executable_bookmaker(bookmaker):
+            valid_quotes.append({**quote, **values, "bookmaker": bookmaker})
+        elif bookmaker_id.isdigit():
+            page_quotes.append({**quote, **values, "bookmaker": f"{bookmaker}（500编号{bookmaker_id}）"})
 
-    if not valid_quotes:
+    if valid_quotes:
+        selected = min(
+            valid_quotes,
+            key=lambda quote: (
+                quote["bookmaker"] != "立博",
+                EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"]),
+            ),
+        )
+    elif page_quotes:
+        valid_quotes = page_quotes
+        selected = page_quotes[0]
+    else:
         return ""
-
-    selected = min(
-        valid_quotes,
-        key=lambda quote: (
-            quote["bookmaker"] != "立博",
-            EXECUTABLE_BOOKMAKER_ALLOWLIST.index(quote["bookmaker"]),
-        ),
-    )
     preferred_quotes = [
         quote for bookmaker in ("Bet365", "立博")
         for quote in valid_quotes

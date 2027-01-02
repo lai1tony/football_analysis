@@ -4,9 +4,10 @@ import unittest
 import collection_service as service
 
 
-def record(date, home="主队", away="对手", score="2-1", half="1-0", handicap="-0.5"):
+def record(date, home="主队", away="对手", score="2-1", half="1-0", handicap="-0.5", fid=""):
+    fid_attr = f' fid="{fid}"' if fid else ""
     return (
-        f'<tr><td>英甲</td><td>{date}</td><td class="dz">'
+        f'<tr{fid_attr}><td>英甲</td><td>{date}</td><td class="dz">'
         f'<a href="./shuju-100.shtml"><span class="dz-l"><span class="gray">[3]</span>{home}</span>'
         f'<em>{score}</em><span class="dz-r">{away}<span class="gray">[8]</span></span></a></td>'
         f'<td>{handicap}</td><td>{half}</td><td>胜</td><td>赢</td><td>大</td></tr>'
@@ -104,6 +105,39 @@ class RecentFormCollectionTests(unittest.TestCase):
         self.assertEqual(details["home_home"]["summary"]["goals_for"], 3)
         wrong_page = section("team_zhanji1_1", "拉夫利兰流浪者", record("26-12-19", "拉夫利兰流浪者", "对手"))
         self.assertEqual(service.extract_recent_form_details(wrong_page, match)["home_recent"]["records"], [])
+
+    def test_current_fixture_id_matches_abbreviated_500_list_names(self):
+        fixture = record(
+            "27-01-01", "米尔沃尔", "狼队", score="2-0", half="1-0", handicap="-0.25", fid="1426354",
+        )
+        html = section(
+            "team_zhanji1_1", "米尔沃尔",
+            fixture + record("26-12-30", "米尔沃尔", "朴茨茅斯", score="4-2"),
+        )
+        html += section(
+            "team_zhanji1_0", "狼队",
+            fixture + record("26-12-30", "沃特福德", "狼队", score="0-0"),
+        )
+        html += section(
+            "team_zhanji2_1", "米尔沃尔",
+            record("26-12-30", "米尔沃尔", "朴茨茅斯", score="4-2"),
+        )
+        html += section(
+            "team_zhanji2_0", "狼队",
+            record("26-12-30", "沃特福德", "狼队", score="0-0"),
+        )
+        match = {"match_id": "1426354", "home_team": "米尔沃", "away_team": "伍尔弗",
+                 "kickoff_at": "2027-01-01 20:30:00"}
+
+        details = service.extract_recent_form_details(html, match)
+
+        for key in ("home_recent", "away_recent", "home_home", "away_away"):
+            self.assertEqual(len(details[key]["records"]), 1, key)
+            self.assertNotIn("note", details[key])
+        self.assertEqual(details["home_recent"]["team"], "米尔沃尔")
+        self.assertEqual(details["home_recent"]["records"][0]["home_team"], "米尔沃尔")
+        self.assertEqual(details["away_recent"]["team"], "狼队")
+        self.assertEqual(details["away_recent"]["records"][0]["away_team"], "狼队")
 
     def test_build_sections_exposes_details_and_old_rows_remain_compatible(self):
         details = service.extract_recent_form_details("", self.match)

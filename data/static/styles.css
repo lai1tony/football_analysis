@@ -1194,11 +1194,16 @@ a:hover {
   margin-bottom: 12px;
 }
 
-.hero-action-bar form {
-  width: auto;
-  max-width: none;
-  flex: 0 1 220px;
-  min-width: 188px;
+@media (min-width: 981px) {
+  .hero-action-bar form {
+    flex: 1 1 auto;
+    min-width: max-content;
+    max-width: 220px;
+  }
+
+  .hero-action-bar .market-prediction-form {
+    max-width: 188px;
+  }
 }
 
 .hero-action-bar .btn {

@@ -1,5 +1,6 @@
 import json
 import os
+from functools import partial
 from threading import Thread
 
 from flask import Flask, jsonify, redirect, render_template, request, url_for
@@ -59,13 +60,13 @@ from feature_engine import extract_asian_handicap, format_handicap_magnitude
 from source_500_client import LIVE_SELECTABLE_URL
 from handicap_transparent_market_strategy import METRICS as HANDICAP_TRANSPARENT_MARKET_METRICS
 from handicap_transparent_market_strategy import STRATEGY_KEY as HANDICAP_TRANSPARENT_MARKET_STRATEGY_KEY
-from prediction_engine import REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+from prediction_engine import REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION, predict_match_market
 from asian_handicap_math import settlement_state
 
 
 app = Flask(__name__)
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
-APP_VERSION = "Ver20270102-02"
+APP_VERSION = "Ver20270103-01"
 HANDICAP_PRODUCTION_STRATEGY_NAME = "透明市场逐场规则"
 
 
@@ -403,7 +404,7 @@ def _decorate_prediction_run(row, analysis=None):
                 unavailable_quote = True
     valid_line = bool(_handicap_magnitude_label(data.get("handicap_line")))
     collected_at = str(current.get("collected_at", "") or "").replace("T", " ")
-    created_at = str(data.get("created_at", "") or "").replace("T", " ")
+    created_at = str(data.get("handicap_predicted_at") or data.get("created_at") or "").replace("T", " ")
     changed_quote = bool(current_quote) and any(
         abs(_safe_float(data.get(saved)) - _safe_float(current_quote.get(collected))) > 1e-9
         for saved, collected in (
@@ -436,6 +437,11 @@ def _decorate_prediction_run(row, analysis=None):
     if data["historical_analysis"]:
         data["handicap_display_line_title"] = "赛后采集盘口"
         data["handicap_prediction_notice"] = "赛后复盘分析，使用赛后采集资料；结算结果单独统计。"
+    if data.get("effective_action_source") == "review_model" and not data.get("handicap_recommended_side"):
+        data["handicap_prediction_stale"] = False
+        data["handicap_line_label"] = ""
+        data["handicap_display_side_label"] = "预测失败" if data.get("handicap_reason") else "未预测"
+        data["handicap_prediction_notice"] = ""
     data["over_under_settlement_label"] = "未结算"
     score = str(current.get("actual_score", "") or "").replace(":", "-").replace("：", "-").split("-")
     if data.get("over_under_prediction_status") == "completed" and data.get("over_under_prediction") in {"over", "under"}:
@@ -652,6 +658,7 @@ def index():
         if canonical_prediction is not None
         else None
     )
+    failed_predictions = []
     unsettled_matches = []
     for match in matches:
         actual_result = str(match.get("actual_result", "") or "").strip()
@@ -661,6 +668,23 @@ def index():
             if match_id == selected_match_id
             else get_canonical_prediction_run(match_id)
         )
+        prediction_data = dict(prediction or {})
+        aborted = match.get("aborted_prediction_market")
+        failed_markets = []
+        if aborted == "wdl" or (
+            prediction_data.get("llm_review_status") == "failed" and not prediction_data.get("recommended_outcome")
+        ):
+            failed_markets.append("胜平负")
+        if aborted == "handicap" or (
+            prediction_data.get("effective_action_source") == "review_model"
+            and not prediction_data.get("handicap_recommended_side")
+            and prediction_data.get("handicap_reason")
+        ):
+            failed_markets.append("让球")
+        if prediction_data.get("over_under_prediction_status") == "failed":
+            failed_markets.append("大小球")
+        if failed_markets:
+            failed_predictions.append({"match": match, "markets": "、".join(failed_markets)})
         feedback = (
             canonical_feedback
             if match_id == selected_match_id
@@ -684,18 +708,17 @@ def index():
         if actual_result not in {"home", "draw", "away"} or prediction is None:
             continue
         if (
-            prediction["strategy_version"] == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
-            or prediction["handicap_strategy_version"] == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+            prediction_data.get("strategy_version") == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
+            or prediction_data.get("handicap_strategy_version") == REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION
         ):
             match["prediction_miss_label"] = "赛后复盘"
             continue
-        prediction_data = dict(prediction)
         wdl_missed = (
             prediction_data.get("recommended_outcome") in {"home", "draw", "away"}
             and feedback_data.get("hit_recommendation") is not None
             and not int(feedback_data["hit_recommendation"] or 0)
         )
-        side = prediction_data.get("handicap_recommended_side")
+        side = "" if prediction_data.get("handicap_post_match") else prediction_data.get("handicap_recommended_side")
         state = str(feedback_data.get("handicap_settlement_state") or "")
         handicap_missed = side in {"home", "away"} and state in {"half_loss", "full_loss"}
         if side in {"home", "away"} and not state:
@@ -764,6 +787,7 @@ def index():
         available_match_ids=available_match_ids,
         issues=issues,
         stats=stats,
+        failed_predictions=failed_predictions,
         unsettled_matches=unsettled_matches,
         collection_issue_matches=collection_issue_matches,
         review_model_feedback_summary=review_model_feedback_summary,
@@ -982,18 +1006,20 @@ def collect_all():
 
 
 @app.post("/predict/<match_id>")
-def predict_single(match_id: str):
+@app.post("/predict/<match_id>/<any(handicap,over_under):market>")
+def predict_single(match_id: str, market: str = ""):
     _ensure_db_initialized()
     issue = request.form.get("issue", "")
+    predict = partial(predict_match_market, match_id, market) if market else partial(
+        predict_match, match_id, ensure_collected=False,
+    )
     if _wants_async_json():
         payload = _start_background_task(
             kind="predict-single",
-            title="预测当前对赛",
+            title="预测当前对赛" + {"handicap": "让球", "over_under": "大小球"}.get(market, ""),
             match_id=match_id,
             issue=issue,
-            action=lambda task_id: predict_match(
-                match_id,
-                ensure_collected=False,
+            action=lambda task_id: predict(
                 progress_callback=_task_progress_callback(
                     task_id,
                     total_items=1,
@@ -1002,11 +1028,7 @@ def predict_single(match_id: str):
             ),
         )
         return jsonify(payload)
-    return _run_action(
-        lambda: predict_match(match_id, ensure_collected=False),
-        match_id=match_id,
-        issue=issue,
-    )
+    return _run_action(predict, match_id=match_id, issue=issue)
 
 
 def _predict_issue_and_refresh_top_picks(
@@ -1020,6 +1042,7 @@ def _predict_issue_and_refresh_top_picks(
         ensure_collected=False,
         progress_callback=progress_callback,
         match_ids=match_ids,
+        parallel_matches=True,
     )
     return result
 

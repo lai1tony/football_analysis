@@ -85,9 +85,11 @@ notepad .env
 | 独立复核预测 | `COLLECTION_BASE_URL` | 预测模型的 OpenAI-compatible 接口地址 |
 | 独立复核预测 | `COLLECTION_APIKEY` | 预测服务的 API 密钥 |
 | 独立复核预测 | `COLLECTION_MODEL` | 预测服务中可用的模型名称 |
+| 独立复核预测 | `COLLECTION_REVIEW_MAX_TOKENS` | 首次请求的生成上限，范围 256–4096，默认 900 |
+| 独立复核预测 | `COLLECTION_REVIEW_REASONING_EFFORT` | 思考预算：`low`、`medium`、`high`、`xhigh`，默认 `xhigh` |
 | 独立复核预测 | `LLM_REVIEW_ENABLED` | 设为 `true`，或在配置页勾选“启用复核模型独立预测” |
 
-两组可以使用同一服务或不同模型，但仍需分别填齐。`.env.example` 目前没有列出 `COLLECTION_BASE_URL`，需要自行添加或通过网页配置保存。
+两组可以使用同一服务或不同模型，但仍需分别填齐。模板中的地址、模型名和密钥均为占位值。已有旧版 `.env` 时，按表补齐缺项即可，不要用模板覆盖原配置。
 
 以下内容只是格式示例，必须换成实际服务信息：
 

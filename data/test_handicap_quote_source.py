@@ -70,6 +70,37 @@ class HandicapQuoteSourceTests(unittest.TestCase):
         quotes = [self._quote("威廉希尔", 0.25, 0.5), self._quote("Bet365", -0.5, -0.75)]
         self.assertEqual(self._summary(quotes), self._summary(list(reversed(quotes))))
 
+    def test_yazhi_uses_first_complete_page_company_without_whitelisted_quotes(self):
+        html = """
+        <table>
+          <tr class="tr1" xls="row" id="1484"><td>1</td><td>o***</td><td>
+            <table class="pl_table_data">
+              <tr><td>0.770↑</td><td ref="0.75">受半球/一球 升</td><td>0.850↓</td></tr>
+              <tr><td>0.480</td><td ref="1">受一球</td><td>1.400</td></tr>
+            </table>
+          </td></tr>
+          <tr class="tr2" xls="row" id="863"><td>2</td><td>1****</td><td>
+            <table class="pl_table_data">
+              <tr><td>0.77</td><td>受半球/一球</td><td>0.87</td></tr>
+              <tr><td>0.77</td><td>受半球/一球</td><td>0.87</td></tr>
+            </table>
+          </td></tr>
+        </table>
+        """
+        summary = build_asian_handicap_summary(html)
+        self.assertTrue(has_parseable_asian_handicap_summary(summary))
+        self.assertIn("盘口公司=o***", summary)
+        self.assertIn("1484", summary)
+        self.assertIn("初盘 0.48/主队受让一球/1.4 -> 即时 0.77/主队受让半球/一球/0.85", summary)
+
+    def test_page_fallback_never_displaces_a_valid_whitelisted_company(self):
+        other = {**self._quote("o***"), "bookmaker_id": "1484"}
+        allowed = self._quote("澳门")
+        self.assertEqual(self._summary([other, allowed]), self._summary([allowed]))
+        incomplete = {**allowed, "initial_home_odds": 0}
+        self.assertIn("盘口公司=o***", self._summary([incomplete, other]))
+        self.assertEqual(self._summary([incomplete, {**other, "current_away_odds": 0}]), "")
+
     def test_nonquarter_and_unknown_summary_lines_are_rejected(self):
         for line in ("0.625", "-3.85", "未知球", "主队让未知盘口"):
             with self.subTest(line=line):

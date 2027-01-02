@@ -30,6 +30,7 @@ from asian_handicap_math import (
     settlement_state as handicap_settlement_state,
 )
 from collection_repository import (
+    BATCH_PREDICTION_ACTIVE,
     HISTORICAL_SETTLEMENT_ACTIVE,
     clear_prediction_runs,
     expire_pending_manual_reviews,
@@ -42,16 +43,19 @@ from collection_repository import (
     get_latest_issue,
     get_match_analysis,
     get_prediction_run,
+    in_parallel_match_batch,
     init_db,
     list_backtest_rows,
     list_matches_by_issue,
     list_matches_pending_settlement,
     list_prediction_runs,
+    record_aborted_prediction,
     save_feedback_log,
     save_strategy_shadow_run,
     settle_strategy_shadow_runs,
     list_strategy_shadow_runs,
     save_feature_snapshot,
+    save_market_prediction,
     save_prediction_run,
     serialized_match_operation,
     supersede_pending_manual_reviews,
@@ -1409,20 +1413,28 @@ def _request_review_response(
     model: str,
     *,
     messages: list[dict[str, str]],
+    timeout: int = 45,
+    truncation_retry_instruction: str = "",
 ) -> dict[str, Any]:
+    parallel = in_parallel_match_batch()
     request_kwargs = {
         "messages": messages,
         "temperature": 0.5,
         "max_tokens": get_review_max_tokens(),
         "extra_payload": {"reasoning_effort": get_review_reasoning_effort()},
-        "timeout": 45,
+        "timeout": timeout,
         "max_retries": 2,
         "retry_backoff_seconds": 2.0,
         "min_interval_seconds": 2.0,
-        "serialize_requests": not HISTORICAL_SETTLEMENT_ACTIVE.get(),
+        "serialize_requests": not parallel,
         "require_non_empty_content": True,
     }
-    if HISTORICAL_SETTLEMENT_ACTIVE.get():
+    if truncation_retry_instruction:
+        system, *rest = messages
+        request_kwargs["truncation_retry_messages"] = [
+            {**system, "content": f"{system['content']}\n{truncation_retry_instruction}"}, *rest,
+        ]
+    if parallel:
         request_kwargs["pace_requests"] = True
     try:
         return request_openai_compatible_chat(
@@ -3968,6 +3980,20 @@ def _parse_review_model_prediction_payload(
     wdl_code = payload.get("wdl")
     if isinstance(wdl_code, bool) or not isinstance(wdl_code, int) or wdl_code not in {0, 1, 3}:
         raise ValueError("复核模型赛果编码必须为 3、1 或 0")
+    outcomes = {3: "home", 1: "draw", 0: "away"}
+    return {
+        "status": "completed",
+        "wdl_code": wdl_code,
+        "recommended_outcome": outcomes[wdl_code],
+        **_review_handicap_fields(payload, collected_data),
+        "wdl_reason": str(payload.get("wdl_reason", payload.get("reason", "")) or "").strip()[:500],
+        "reason": str(payload.get("reason", "") or "").strip()[:500],
+        "raw": str(raw_text or "")[:5000],
+        "model_name": model_name,
+    }
+
+
+def _review_handicap_fields(payload: Mapping[str, Any], collected_data: Mapping[str, Any]) -> dict[str, Any]:
     side = str(payload.get("handicap_side", "") or "").strip().lower()
     if side not in {"home", "away"}:
         raise ValueError("复核模型让球方向必须为 home 或 away")
@@ -3982,11 +4008,7 @@ def _parse_review_model_prediction_payload(
     ) <= 0:
         raise ValueError("采集的即时亚盘水位无效")
 
-    outcomes = {3: "home", 1: "draw", 0: "away"}
     return {
-        "status": "completed",
-        "wdl_code": wdl_code,
-        "recommended_outcome": outcomes[wdl_code],
         "handicap_recommended_side": side,
         "handicap_line": safe_float(handicap.get("current_line")),
         "handicap_home_odds": safe_float(handicap.get("current_home_odds")),
@@ -3994,16 +4016,19 @@ def _parse_review_model_prediction_payload(
         "handicap_initial_line": safe_float(handicap.get("initial_line")),
         "handicap_initial_home_odds": safe_float(handicap.get("initial_home_odds")),
         "handicap_initial_away_odds": safe_float(handicap.get("initial_away_odds")),
-        "wdl_reason": str(payload.get("wdl_reason", payload.get("reason", "")) or "").strip()[:500],
         "handicap_reason": str(payload.get("handicap_reason", payload.get("reason", "")) or "").strip()[:500],
-        "reason": str(payload.get("reason", "") or "").strip()[:500],
-        "raw": str(raw_text or "")[:5000],
-        "model_name": model_name,
     }
+
+
+class _MarketPredictionError(RuntimeError):
+    def __init__(self, market: str, message: str):
+        super().__init__(message)
+        self.market = market
 
 
 def run_review_model_prediction(
     row: Mapping[str, Any], *, allow_historical: bool = False, prediction_at: str | None = None,
+    handicap_only: bool = False,
 ) -> dict[str, Any]:
     if not _llm_review_globally_enabled():
         raise RuntimeError("复核模型已关闭，当前不会生成模型预测")
@@ -4017,7 +4042,7 @@ def run_review_model_prediction(
     collected_data = collection_service.collected_match_data(row)
     handicap_summary = str(collected_data.get("asian_handicap_summary", "") or "")
     if not handicap_summary.startswith("500亚盘单公司 "):
-        raise RuntimeError("复核模型预测失败：亚盘缺少真实单公司报价，请重新采集")
+        raise _MarketPredictionError("handicap", "复核模型预测失败：亚盘缺少真实单公司报价，请重新采集")
     captured_at = handicap_summary.partition("快照时间=")[2].partition("；")[0].partition(";")[0]
     captured_at = captured_at or str(_row_field(row, "collected_at", "") or "")
     kickoff_at = collection_service._normalized_kickoff_at(
@@ -4036,11 +4061,11 @@ def run_review_model_prediction(
             raise RuntimeError("历史复盘失败：开赛时间或亚盘报价晚于预测时间")
         historical_analysis = True
     if not historical_analysis and not collection_service._is_pre_match_capture(captured_at, kickoff_at):
-        raise RuntimeError("复核模型预测失败：亚盘缺少有效赛前公司报价；赛后采集需使用历史复盘分析")
+        raise _MarketPredictionError("handicap", "复核模型预测失败：亚盘缺少有效赛前公司报价；赛后采集需使用历史复盘分析")
     if not collection_service.has_parseable_asian_handicap_summary(
         handicap_summary
     ):
-        raise RuntimeError("复核模型预测失败：采集的亚盘摘要缺少可解析的盘口或水位")
+        raise _MarketPredictionError("handicap", "复核模型预测失败：采集的亚盘摘要缺少可解析的盘口或水位")
     if historical_analysis:
         collected_data["analysis_context"] = "赛后复盘：使用赛后采集资料，仅作分析，不作为赛前预测或执行依据。"
 
@@ -4053,23 +4078,23 @@ def run_review_model_prediction(
     if isinstance(details, Mapping) and details:
         handicap_data["recent_form_details"] = dict(details)
 
+    market = "wdl"
     try:
-        outcome_messages = _build_openai_messages(
-            "你只负责足球胜平负独立预测，仅根据提供的采集数据判断赛果。",
-            _build_review_model_prediction_prompt(collected_data),
-        )
+        if not handicap_only:
+            outcome_response = _request_review_response(
+                base_url, api_key, model,
+                messages=_build_openai_messages(
+                    "你只负责足球胜平负独立预测，仅根据提供的采集数据判断赛果。",
+                    _build_review_model_prediction_prompt(collected_data),
+                ),
+            )
+            outcome_raw = str(outcome_response.get("content", "") or "")
+            outcome = _parse_review_model_outcome_response(outcome_raw)
+        market = "handicap"
         handicap_messages = _build_openai_messages(
             "你只负责亚洲让球盘独立预测，仅根据提供的采集数据和盘口判断赢盘方。",
             _build_review_model_handicap_prompt(handicap_data),
         )
-        outcome_response = _request_review_response(
-            base_url,
-            api_key,
-            model,
-            messages=outcome_messages,
-        )
-        outcome_raw = str(outcome_response.get("content", "") or "")
-        outcome = _parse_review_model_outcome_response(outcome_raw)
         handicap_response = _request_review_response(
             base_url,
             api_key,
@@ -4078,6 +4103,13 @@ def run_review_model_prediction(
         )
         handicap_raw = str(handicap_response.get("content", "") or "")
         handicap = _parse_review_model_handicap_response(handicap_raw)
+        if handicap_only:
+            return {
+                **_review_handicap_fields(handicap, collected_data),
+                "handicap_raw": handicap_raw[:5000],
+                "model_name": model,
+                "historical_analysis": historical_analysis,
+            }
         wdl_reason = outcome["reason"].strip()[:500]
         handicap_reason = handicap["reason"].strip()[:500]
         result = _parse_review_model_prediction_payload(
@@ -4100,7 +4132,7 @@ def run_review_model_prediction(
         result["historical_analysis"] = historical_analysis
         return result
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"复核模型预测失败：{str(exc)[:240]}") from exc
+        raise _MarketPredictionError(market, f"复核模型预测失败：{str(exc)[:240]}") from exc
 
 
 def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> str:
@@ -4146,7 +4178,7 @@ def _build_review_model_over_under_prompt(collected_data: Mapping[str, Any]) -> 
         "例如2.75球拆为2.5和3球，总进球3球时大球赢半、小球输半。\n"
         "缺失为未知，不是零进球或双方相同；冲突按口径、时效、可信度取舍。"
         "选择所依据即时盘口下证据更充分的一边，不以高水回报代替判断。\n"
-        "理由用简短中文说明关键攻守事实、所依据公司及真实即时大小球盘口、"
+        "理由限120个汉字以内，简述关键攻守事实、所依据公司及真实即时大小球盘口、"
         "近期及对应主客场有效样本、总进球范围与门槛的关系、主要反证或信息缺口。\n"
         "只输出以下两字段 JSON，不加 Markdown、额外字段或分析过程，"
         "不输出胜平负、让球方向、比分或新盘口："
@@ -4226,6 +4258,8 @@ def run_review_model_over_under_prediction(
     try:
         response = _request_review_response(
             base_url, api_key, model,
+            timeout=60,
+            truncation_retry_instruction="只输出完整的两字段 JSON，reason 限60字以内，概括关键依据、盘口与风险。",
             messages=_build_openai_messages(
                 "你只负责足球大小球独立预测，仅根据全部采集数据及真实大小球盘口判断。",
                 _build_review_model_over_under_prompt(collected_data),
@@ -5653,6 +5687,17 @@ def _apply_issue_production_strategies(
     )
 
 
+def _over_under_run_fields(totals: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "over_under_line": totals.get("line"),
+        "over_under_prediction": str(totals.get("prediction", "") or ""),
+        "over_under_prediction_status": str(totals.get("status", "") or ""),
+        "over_under_prediction_reason": str(totals.get("reason", "") or ""),
+        "over_under_prediction_raw": str(totals.get("raw", "") or ""),
+        "over_under_prediction_model_name": str(totals.get("model_name", "") or ""),
+    }
+
+
 def _build_review_model_run_payload(
     data: Mapping[str, Any],
     prediction: Mapping[str, Any],
@@ -5793,32 +5838,22 @@ def _build_review_model_run_payload(
         })
     if over_under_prediction is not None:
         totals = over_under_prediction
-        payload.update({
-            "over_under_line": totals.get("line"),
-            "over_under_prediction": str(totals.get("prediction", "") or ""),
-            "over_under_prediction_status": str(totals.get("status", "") or ""),
-            "over_under_prediction_reason": str(totals.get("reason", "") or ""),
-            "over_under_prediction_raw": str(totals.get("raw", "") or ""),
-            "over_under_prediction_model_name": str(totals.get("model_name", "") or ""),
-        })
+        payload.update(_over_under_run_fields(totals))
         side_label = {"over": "大球", "under": "小球"}.get(totals.get("prediction"), "未预测")
         line_text = f"（实际盘口 {totals['line']:g} 球）" if totals.get("line") is not None else ""
         payload["final_report"] += f"；大小球：{side_label}{line_text}；{totals.get('reason', '')}"
     return payload
 
 
-def _predict_match_with_review_model(
-    data: Mapping[str, Any],
-    *,
-    created_at: str,
-    progress_callback=None,
-) -> dict[str, Any]:
-    data = dict(data)
+def _prepare_review_match(data: dict[str, Any], created_at: str, *, include_handicap: bool = True) -> bool:
     kickoff_at = collection_service._normalized_kickoff_at(
         data.get("kickoff_at") or data.get("match_time"),
         issue=data.get("issue"),
         reference_time=created_at,
     )
+    allow_historical = collection_service._is_pre_match_capture(kickoff_at, created_at)
+    if not include_handicap:
+        return allow_historical
     snapshots = [
         dict(snapshot)
         for snapshot in collection_service.list_odds_snapshots_for_match(str(data["match_id"]))
@@ -5827,7 +5862,6 @@ def _predict_match_with_review_model(
     source_summary = collection_service.build_asian_handicap_summary_from_snapshots(
         snapshots, kickoff_at=kickoff_at,
     )
-    allow_historical = collection_service._is_pre_match_capture(kickoff_at, created_at)
     if not source_summary and allow_historical:
         source_summary = collection_service.build_asian_handicap_summary_from_snapshots(
             snapshots, kickoff_at=kickoff_at, allow_historical=True,
@@ -5838,7 +5872,18 @@ def _predict_match_with_review_model(
         summary_capture = str(data.get("asian_handicap_summary", "") or "").partition("快照时间=")[2].partition("；")[0].partition(";")[0]
         summary_capture = summary_capture or str(data.get("collected_at", "") or "")
         if summary_capture > created_at:
-            raise RuntimeError("复核模型预测失败：亚盘报价晚于预测时间")
+            raise _MarketPredictionError("handicap", "复核模型预测失败：亚盘报价晚于预测时间")
+    return allow_historical
+
+
+def _predict_match_with_review_model(
+    data: Mapping[str, Any],
+    *,
+    created_at: str,
+    progress_callback=None,
+) -> dict[str, Any]:
+    data = dict(data)
+    allow_historical = _prepare_review_match(data, created_at)
     match_label = f"{data['home_team']} vs {data['away_team']}"
     _emit_progress(
         progress_callback,
@@ -5935,6 +5980,102 @@ def _predict_match_with_review_model(
     }
 
 
+def _handicap_run_fields(previous: dict, prediction: dict) -> dict[str, Any]:
+    try:
+        raw = json.loads(previous.get("llm_review_raw") or "{}")
+    except ValueError:
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    raw["handicap"] = prediction.get("handicap_raw", "")
+    reasons = []
+    if previous.get("llm_review_reason"):
+        reasons.append("胜平负依据：" + previous["llm_review_reason"])
+    reasons.append("让球依据：" + prediction["handicap_reason"])
+    return {
+        **{key: prediction.get(key, 0.0) for key in (
+            "handicap_line", "handicap_initial_line", "handicap_home_odds", "handicap_away_odds",
+            "handicap_initial_home_odds", "handicap_initial_away_odds",
+        )},
+        "handicap_recommended_side": prediction.get("handicap_recommended_side", ""),
+        "handicap_reason": prediction["handicap_reason"],
+        "handicap_prediction_model_name": prediction.get("model_name", ""),
+        "llm_review_raw": json.dumps(raw, ensure_ascii=False),
+        "llm_summary": "；".join(reasons),
+    }
+
+
+def _market_prediction_report(run: dict) -> str:
+    parts = []
+    outcome = run.get("recommended_outcome")
+    if outcome:
+        parts.append(f"胜平负：{_choice_label(outcome)}；{run.get('llm_review_reason', '')}")
+    if run.get("handicap_recommended_side"):
+        side = "主队" if run["handicap_recommended_side"] == "home" else "客队"
+        prefix = "赛后复盘：" if run.get("handicap_post_match") else ""
+        parts.append(
+            f"{prefix}让球方向：{side}；盘口 {run['handicap_line']:+.2f}，"
+            f"主水 {run['handicap_home_odds']:.2f}，客水 {run['handicap_away_odds']:.2f}；{run['handicap_reason']}"
+        )
+    elif run.get("handicap_reason"):
+        parts.append(f"让球未预测：{run['handicap_reason']}")
+    if run.get("over_under_prediction_status"):
+        side = {"over": "大球", "under": "小球"}.get(run.get("over_under_prediction"), "未预测")
+        line = run.get("over_under_line")
+        line_text = f"（实际盘口 {line:g} 球）" if line is not None else ""
+        prefix = "赛后复盘：" if run.get("over_under_post_match") else ""
+        parts.append(f"{prefix}大小球：{side}{line_text}；{run['over_under_prediction_reason']}")
+    return "；".join(parts)
+
+
+@serialized_match_operation
+def predict_match_market(match_id: str, market: str, *, progress_callback=None) -> dict[str, Any]:
+    label = {"handicap": "让球", "over_under": "大小球"}[market]
+    row = get_match_analysis(match_id)
+    failure = get_collection_failure_reason(row, require_handicap=market == "handicap")
+    if failure:
+        raise RuntimeError(f"无法预测{label}：{failure}")
+    data = dict(row)
+    runs = list_prediction_runs(match_id, limit=1)
+    previous = dict(runs[0]) if runs else {}
+    if previous and not _is_review_model_run(previous):
+        raise RuntimeError("当前场次为旧版算法记录，请先生成当前对赛预测。")
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    match_label = f"{data['home_team']} vs {data['away_team']}"
+    _emit_progress(
+        progress_callback, current_item_label=match_label, current_step=f"{label}独立预测",
+        message=f"正在预测{label}：{match_label}",
+    )
+    historical = _prepare_review_match(data, created_at, include_handicap=market == "handicap")
+    if market == "over_under":
+        totals = run_review_model_over_under_prediction(
+            data, prediction_at=created_at, allow_historical=historical,
+        )
+        fields = _over_under_run_fields(totals)
+        failure = "" if totals["status"] == "completed" else totals["reason"]
+    else:
+        try:
+            prediction = run_review_model_prediction(
+                data, prediction_at=created_at, allow_historical=historical, handicap_only=True,
+            )
+        except RuntimeError as exc:
+            failure = str(exc)
+            prediction = {"handicap_reason": failure}
+        fields = _handicap_run_fields(previous, prediction)
+
+    fields[f"{market}_predicted_at"] = created_at
+    fields[f"{market}_post_match"] = int(historical)
+    fields["final_report"] = _market_prediction_report({**previous, **fields})
+    version = REVIEW_MODEL_POST_MATCH_STRATEGY_VERSION if historical else REVIEW_MODEL_STRATEGY_VERSION
+    run_id = save_market_prediction(match_id, data["issue"], created_at, version, market, fields)
+    action = "赛后复盘" if historical else "预测"
+    return {
+        "run_id": run_id, "match_id": match_id,
+        "status_message": f"{label}未生成：{failure}" if failure else f"{label}{action}完成：{match_label}",
+        "status_level": "warning" if failure else "success",
+    }
+
+
 @serialized_match_operation
 def predict_match(
     match_id: str,
@@ -5943,7 +6084,7 @@ def predict_match(
     apply_issue_strategy: bool = True,
     use_llm: bool = True,
 ) -> dict[str, Any]:
-    if not HISTORICAL_SETTLEMENT_ACTIVE.get():
+    if not in_parallel_match_batch():
         init_db()
     clear_prediction_runs(match_id)
     expire_pending_manual_reviews(match_id=match_id)
@@ -5968,11 +6109,15 @@ def predict_match(
     match_label = f"{data['home_team']} vs {data['away_team']}"
     now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if use_llm:
-        return _predict_match_with_review_model(
-            data,
-            created_at=now_text,
-            progress_callback=progress_callback,
-        )
+        try:
+            return _predict_match_with_review_model(
+                data,
+                created_at=now_text,
+                progress_callback=progress_callback,
+            )
+        except _MarketPredictionError as exc:
+            record_aborted_prediction(match_id, exc.market)
+            raise
 
     _emit_progress(
         progress_callback,
@@ -6194,6 +6339,12 @@ def predict_match(
     }
 
 
+# Share three slots across web batches; only these dedicated workers use paced requests.
+_BATCH_PREDICTION_POOL = ThreadPoolExecutor(
+    max_workers=3, initializer=BATCH_PREDICTION_ACTIVE.set, initargs=(True,),
+)
+
+
 def predict_issue(
     issue: str | None = None,
     ensure_collected: bool = False,
@@ -6201,6 +6352,8 @@ def predict_issue(
     use_llm: bool = True,
     match_ids: list[str] | None = None,
     include_settled_strategy_updates: bool = False,
+    *,
+    parallel_matches: bool = False,
 ) -> dict[str, Any]:
     init_db()
     rows = list_matches_by_issue(issue)
@@ -6208,13 +6361,8 @@ def predict_issue(
     if selected_match_ids:
         rows = [row for row in rows if str(row["match_id"]).strip() in selected_match_ids]
     total_matches = len(rows)
-    results: list[dict[str, Any]] = []
-    skipped_matches: list[dict[str, Any]] = []
-    prediction_failed_matches: list[dict[str, Any]] = []
-    review_failed_matches: list[dict[str, Any]] = []
-    manual_review_matches: list[dict[str, Any]] = []
-    expert_review_failed_matches: list[dict[str, Any]] = []
-    predicted_count = 0
+    completed = 0
+    progress_lock = Lock()
 
     _emit_progress(
         progress_callback,
@@ -6225,8 +6373,23 @@ def predict_issue(
         message=f"准备预测 {total_matches} 场对赛。",
     )
 
-    for index, row in enumerate(rows, start=1):
+    def _predict_item(item):
+        index, row = item
         match_label = f"{row['home_team']} vs {row['away_team']}"
+
+        def _match_progress(*, finished=False, **payload):
+            nonlocal completed
+            with progress_lock:
+                if finished:
+                    completed += 1
+                payload.setdefault("current_item_label", match_label)
+                payload.update(
+                    total_items=total_matches,
+                    completed_items=completed,
+                    current_item_index=completed if finished else completed + 1,
+                )
+                _emit_progress(progress_callback, **payload)
+
         collection_failure_reason = get_collection_failure_reason(row)
         if collection_failure_reason:
             clear_prediction_runs(str(row["match_id"]))
@@ -6237,39 +6400,18 @@ def predict_issue(
                 "status": "skipped",
                 "reason": collection_failure_reason,
             }
-            skipped_matches.append(skipped_entry)
-            results.append(skipped_entry)
-            _emit_progress(
-                progress_callback,
-                total_items=total_matches,
-                completed_items=index,
-                current_item_index=index,
-                current_item_label=match_label,
+            _match_progress(
+                finished=True,
                 current_step="当前场次跳过",
                 message=f"第 {index}/{total_matches} 场跳过：{match_label}，{collection_failure_reason}",
                 level="warning",
             )
-            continue
+            return {"result": skipped_entry, "skipped": skipped_entry}
 
-        _emit_progress(
-            progress_callback,
-            total_items=total_matches,
-            completed_items=index - 1,
-            current_item_index=index,
-            current_item_label=match_label,
+        _match_progress(
             current_step="进入当前场次",
             message=f"正在预测第 {index}/{total_matches} 场：{match_label}",
         )
-
-        def _match_progress(**payload):
-            merged_payload = {
-                "total_items": total_matches,
-                "completed_items": index - 1,
-                "current_item_index": index,
-                "current_item_label": match_label,
-            }
-            merged_payload.update(payload)
-            _emit_progress(progress_callback, **merged_payload)
 
         try:
             match_result = predict_match(
@@ -6279,23 +6421,21 @@ def predict_issue(
                 apply_issue_strategy=False,
                 use_llm=use_llm,
             )
-            results.append(match_result)
-            predicted_count += 1
+            outcome = {"result": match_result}
             if match_result.get("review_failed"):
-                review_failed_entry = {
+                outcome["review_failed"] = {
                     "match_id": row["match_id"],
                     "match_label": match_label,
                     "issue": _row_field(row, "issue", ""),
                     "reason": str(match_result.get("review_failure_reason", "") or "LLM 复核失败"),
                 }
-                review_failed_matches.append(review_failed_entry)
                 completion_message = (
                     f"已完成第 {index}/{total_matches} 场预测：{match_label}；"
                     f"LLM 复核失败并回退算法初判"
                 )
                 completion_level = "warning"
             elif match_result.get("expert_review_failed"):
-                expert_failed_entry = {
+                outcome["expert_review_failed"] = {
                     "match_id": row["match_id"],
                     "match_label": match_label,
                     "issue": _row_field(row, "issue", ""),
@@ -6304,14 +6444,13 @@ def predict_issue(
                         or "专家终审失败，自动观望"
                     ),
                 }
-                expert_review_failed_matches.append(expert_failed_entry)
                 completion_message = (
                     f"已完成第 {index}/{total_matches} 场预测：{match_label}；"
                     "专家终审失败并自动观望"
                 )
                 completion_level = "warning"
             elif match_result.get("manual_review_required"):
-                manual_review_entry = {
+                outcome["manual_review"] = {
                     "match_id": row["match_id"],
                     "match_label": match_label,
                     "issue": _row_field(row, "issue", ""),
@@ -6320,7 +6459,6 @@ def predict_issue(
                         or "二级仲裁要求人工复核"
                     ),
                 }
-                manual_review_matches.append(manual_review_entry)
                 completion_message = (
                     f"已完成第 {index}/{total_matches} 场预测：{match_label}；"
                     "二级仲裁已转入人工复核"
@@ -6329,16 +6467,6 @@ def predict_issue(
             else:
                 completion_message = f"已完成第 {index}/{total_matches} 场预测：{match_label}"
                 completion_level = "info"
-            _emit_progress(
-                progress_callback,
-                total_items=total_matches,
-                completed_items=index,
-                current_item_index=index,
-                current_item_label=match_label,
-                current_step="当前场次完成",
-                message=completion_message,
-                level=completion_level,
-            )
         except Exception as exc:  # noqa: BLE001
             reason = str(exc)
             failed_entry = {
@@ -6348,22 +6476,36 @@ def predict_issue(
                 "status": "failed",
                 "reason": reason,
             }
-            prediction_failed_matches.append(failed_entry)
-            results.append(failed_entry)
-            _emit_progress(
-                progress_callback,
-                total_items=total_matches,
-                completed_items=index,
-                current_item_index=index,
-                current_item_label=match_label,
+            _match_progress(
+                finished=True,
                 current_step="当前场次失败",
                 message=f"第 {index}/{total_matches} 场预测失败：{match_label}，{reason}",
                 level="warning",
             )
-            continue
+            return {"result": failed_entry, "failed": failed_entry}
 
+        _match_progress(
+            finished=True, current_step="当前场次完成",
+            message=completion_message, level=completion_level,
+        )
+        return outcome
+
+    parallel = parallel_matches and use_llm and total_matches > 1
+    run = _BATCH_PREDICTION_POOL.map if parallel else map
+    outcomes = list(run(_predict_item, enumerate(rows, start=1)))
+
+    def _entries(key):
+        return [outcome[key] for outcome in outcomes if key in outcome]
+
+    results = _entries("result")
+    skipped_matches = _entries("skipped")
+    prediction_failed_matches = _entries("failed")
+    review_failed_matches = _entries("review_failed")
+    manual_review_matches = _entries("manual_review")
+    expert_review_failed_matches = _entries("expert_review_failed")
     skipped_count = len(skipped_matches)
     prediction_failed_count = len(prediction_failed_matches)
+    predicted_count = total_matches - skipped_count - prediction_failed_count
     review_failed_count = len(review_failed_matches)
     manual_review_count = len(manual_review_matches)
     expert_review_failed_count = len(expert_review_failed_matches)
@@ -6737,6 +6879,8 @@ def _auto_roi_delta(run: Mapping[str, Any], actual_result: str) -> float:
 def _auto_handicap_roi_delta(run: Mapping[str, Any], actual_score: str) -> tuple[str, str, int, float]:
     action = str(_row_field(run, "handicap_recommendation", "") or "")
     side = str(_row_field(run, "handicap_recommended_side", "") or "")
+    if side not in {"home", "away"} and _is_review_model_run(run):
+        return "", "", 0, 0.0
     line = safe_float(_row_field(run, "handicap_line"))
     actual_handicap_result = _settle_handicap_result(actual_score, line)
     numbers = [int(item) for item in re.findall(r"\d+", str(actual_score or ""))[:2]]

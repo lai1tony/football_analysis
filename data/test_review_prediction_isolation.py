@@ -65,7 +65,9 @@ class ReviewPredictionIsolationTests(unittest.TestCase):
         self.assertEqual(result["handicap_reason"], "AH_ONLY_REASON_客队受让赢盘")
         self.assertEqual(result["wdl_raw"], wdl_raw)
         self.assertEqual(result["handicap_raw"], handicap_raw)
-        self.assertEqual(json.loads(result["raw"]), {"outcome": wdl_raw, "handicap": handicap_raw})
+        self.assertEqual(json.loads(result["raw"]), {
+            "outcome": wdl_raw, "handicap": handicap_raw, "historical_analysis": False,
+        })
 
     def test_handicap_request_and_result_are_unchanged_when_wdl_changes(self) -> None:
         row = {

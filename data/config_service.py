@@ -49,6 +49,10 @@ class ChatProtocolError(RuntimeError):
         return self.public_message
 
 
+class ChatTruncatedError(ChatProtocolError):
+    """The provider stopped generation at its token limit."""
+
+
 def load_env_config() -> dict[str, str]:
     """Load .env file and return as dict."""
     config: dict[str, str] = {}
@@ -211,7 +215,7 @@ def _extract_chat_content(
     content = content.strip()
     finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
     if require_non_empty_content and finish_reason in {"length", "max_tokens"}:
-        raise ChatProtocolError(
+        raise ChatTruncatedError(
             "模型回复被截断",
             _response_summary(endpoint=endpoint, response_payload=response_payload, raw_text=raw_text),
             retryable=True,
@@ -332,6 +336,7 @@ def request_openai_compatible_chat(
     serialize_requests: bool = False,
     pace_requests: bool = False,
     require_non_empty_content: bool = False,
+    truncation_retry_messages: list[dict[str, str]] | None = None,
     extra_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Call an OpenAI-compatible /chat/completions endpoint."""
@@ -408,6 +413,11 @@ def request_openai_compatible_chat(
                     _mark_request_finished(bucket)
                     last_error = exc
                     if exc.retryable and attempt < max_retries:
+                        if isinstance(exc, ChatTruncatedError) and truncation_retry_messages:
+                            if payload["max_tokens"] < MAX_REVIEW_MAX_TOKENS:
+                                payload["max_tokens"] = MAX_REVIEW_MAX_TOKENS
+                            else:
+                                payload["messages"] = truncation_retry_messages
                         time.sleep(_generic_retry_delay(attempt, retry_backoff_seconds))
                         attempt += 1
                         continue

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import unittest
@@ -173,6 +174,59 @@ class OverUnderPredictionTests(unittest.TestCase):
             result = pe.run_review_model_over_under_prediction(match_data(), prediction_at="2026-12-26 12:00:00")
         self.assertEqual(result["status"], "failed")
         request.assert_not_called()
+
+    def test_truncated_over_under_retries_with_more_output_tokens(self) -> None:
+        row = match_data()
+        quote = json.loads(row["over_under_summary"])
+        quote["current_line"] = quote["quotes"][1]["current_line"] = 2.25
+        row["over_under_summary"] = json.dumps(quote)
+        attempts = []
+        complete = '{"over_under":"under","reason":"预计总进球低于立博2.25球"}'
+
+        def urlopen(request, timeout):
+            payload = json.loads(request.data)
+            attempts.append(payload)
+            finished = payload["max_tokens"] > 3000 and "60字以内" in payload["messages"][0]["content"]
+            choice = {
+                "finish_reason": "stop" if finished else ("length" if len(attempts) == 1 else "max_tokens"),
+                "message": {"content": complete if finished else '{"over_under":"over","reason":"未完成'},
+            }
+            return io.BytesIO(json.dumps({"choices": [choice]}).encode())
+
+        with (
+            patch.dict(os.environ, {
+                "COLLECTION_REVIEW_MAX_TOKENS": "3000", "COLLECTION_REVIEW_REASONING_EFFORT": "xhigh",
+            }),
+            patch("config_service.urllib.request.urlopen", side_effect=urlopen),
+            patch("config_service.time.sleep"),
+        ):
+            result = pe.run_review_model_over_under_prediction(
+                row, prediction_at="2026-12-26 20:30:00", allow_historical=True,
+            )
+        self.assertEqual(result["status"], "completed", result["reason"])
+        self.assertEqual(result["prediction"], "under")
+        self.assertEqual(result["line"], 2.25)
+        self.assertEqual(result["raw"], complete)
+        self.assertEqual([p["max_tokens"] for p in attempts], [3000, 4096, 4096])
+        for payload in attempts:
+            self.assertEqual(payload["reasoning_effort"], "xhigh")
+            self.assertEqual(payload["messages"][1], attempts[0]["messages"][1])
+            self.assertNotIn("未完成", str(payload["messages"]))
+
+    def test_truncated_over_under_never_uses_partial_predictions(self) -> None:
+        choice = {"finish_reason": "length", "message": {"content": '{"over_under":"over","reason":"不完整"}'}}
+        with (
+            patch("config_service.urllib.request.urlopen", side_effect=[
+                io.BytesIO(json.dumps({"choices": [choice]}).encode()) for _ in range(3)
+            ]) as request,
+            patch("config_service.time.sleep"),
+        ):
+            result = pe.run_review_model_over_under_prediction(match_data(), prediction_at="2026-12-26 12:00:00")
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("截断", result["reason"])
+        self.assertEqual(result["prediction"], "")
+        self.assertEqual(result["raw"], "")
 
     def test_predict_match_sends_third_isolated_request_and_saves_result(self) -> None:
         with (

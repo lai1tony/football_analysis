@@ -2,6 +2,8 @@
 
 `data/` 是当前仓库唯一真实可运行的应用主体，负责足球比赛数据同步、采集、预测、学习闭环、回测、赛后反馈和 Flask 检阅页面。
 
+日常操作、单项重试和赛后复盘见[网页使用说明](../docs/USAGE.md)。网页默认使用复核模型，下面的量化模型和策略说明适用于显式选择的算法路径。
+
 ## 模块边界
 
 | 文件 | 职责 |
@@ -58,6 +60,11 @@
   -> collect_all_matches() fast path  # 批量 fast 缺可补字段时定向补采，不重跑完整单场采集
   -> collection_strategy.apply_unified_collection_strategy()
   -> analyses
+  -> predict_match()  # 网页整场：胜平负 -> 让球 -> 大小球
+     或 predict_match_market()  # 单独预测让球或大小球
+  -> prediction_runs -> record_feedback() -> feedback_logs
+
+算法路径（use_llm=False）
   -> predict_match()  # 共享上下文 -> 三套独立模型 -> 旧字段适配
   -> feature_snapshots + prediction_runs
   -> apply_target_batch_strategy_to_issue()
@@ -101,13 +108,13 @@ Transfermarkt / Elo 无标签工件
 
 ## 生产数据库核心表
 
-- `matches`: 对阵、期号、联赛、比赛时间、列表页赔率和列表投注比。
+- `matches`: 对阵、期号、联赛、比赛时间、列表页赔率和列表投注比。整场预测在保存前失败时，`aborted_prediction_market` 标记实际中断的项目，供“最近预测”使用。
 - `analyses`: 采集后的近期状态、交锋、赔率、投注比、投注热度摘要、阵容、球队身价、补采摘要和 `collection_quality_summary`。
-- `feature_snapshots`: 每次预测使用的赛前特征快照；被 `prediction_runs.feature_snapshot_id` 引用后作为不可变证据保留，后续重采集只清理未引用的旧快照。
-- `prediction_runs`: 每次预测 run 的概率、EV、动作、LLM 复核、仲裁、目标批量策略执行动作和报告。
+- `feature_snapshots`: 每场保留最新快照。新快照会使旧预测和对应反馈失效。
+- `prediction_runs`: 每场保留一条当前预测。`save_market_prediction()` 单独写入让球或大小球时，按项目记录预测时间和赛后复盘标记，保留其他项目的方向。
 - `feedback_logs`: 赛果、命中、ROI 和备注。
 - `learning_profiles`: 学习候选、已启用配置、策略诊断和目标门槛。
-- `issue_top_picks`: 每期 TOP3 精选，按每场最新 run 重新计算；页面会结合 `matches` 和 `feedback_logs` 显示命中/错误/待结算状态。
+- `issue_top_picks`: 旧版精选记录，默认网页不展示。
 
 ## 离线训练存储
 
@@ -144,7 +151,11 @@ python data/strict_independent_transfermarkt_strategy_search.py
 
 ## 预测与动作策略
 
-`predict_match()` 是编排入口。它先通过 `build_match_features()` 和 `run_data_quality()` 生成共享数据上下文，再分别调用三套独立模型:
+网页使用 `predict_match(use_llm=True)`，直接根据采集资料分别请求三项预测。胜平负或让球中断时不创建空记录；大小球失败时保留前两项，并记录 `over_under_prediction_status='failed'`。网页批量任务最多同时处理三场。
+
+### 算法路径（use_llm=False）
+
+`predict_match()` 在此路径先通过 `build_match_features()` 和 `run_data_quality()` 生成共享数据上下文，再分别调用三套独立模型:
 
 - `predict_outcome_model(context)`: 胜平负概率、方向、EV、动作、仓位、LLM 复核和仲裁。
 - `predict_handicap_model(context)`: 让球盘方向、覆盖概率、让球 EV、动作和学习策略。
@@ -164,7 +175,7 @@ python data/strict_independent_transfermarkt_strategy_search.py
 
 `wdl_strict_source_selector` 是当前胜平负目标批量生产层。`predict_match()` 保存单场 run 后会对同期期数未结算的 latest runs 应用该策略；`predict_issue()` 整期完成后会再统一应用一次，保证最终执行动作按完整期数重算。策略会写回 `recommendation`、`recommended_outcome`、`suggested_stake_pct`、`effective_recommendation`、`effective_stake_pct`，并把 `effective_action_source` 标记为 `target_batch_strategy`。
 
-策略计算读取原始 `algo_recommendation`、`algo_recommended_outcome`、`algo_suggested_stake_pct`、胜平负概率、EV、比分方向和让球覆盖概率作为基线证据，不读取自己上次写回的最终动作，也不读取让球盘最终推荐侧，避免策略之间互相喂判决。已有 `feedback_logs` 的 run 会被 `apply_target_batch_strategy_to_issue()` 跳过；比赛开赛后再生成的新预测由 `save_prediction_run()` 追加保存，不替换已有赛前 canonical run，也不搬运旧反馈。`init_db()` 保留同场多条 run；存在可解析赛前 run 时，结算使用开赛前最后一条作为 canonical。旧存量如果没有任何赛前 run，兼容逻辑会退回最新可解析 run，但不得把它视为真实赛前证据。页面和 TOP3 优先使用 `effective_recommendation`，为空时才回退到原始 `recommendation`。TOP3 会优先选 `主推/轻仓`，可执行不足 3 场时才用 `观望` 补齐。
+策略计算读取原始 `algo_recommendation`、`algo_recommended_outcome`、`algo_suggested_stake_pct`、胜平负概率、EV、比分方向和让球覆盖概率作为基线证据，不读取自己上次写回的最终动作，也不读取让球盘最终推荐侧。已有 `feedback_logs` 的 run 会被 `apply_target_batch_strategy_to_issue()` 跳过。整场重算会替换旧记录并清除原反馈；结算使用当前保留的预测，开球后的新结果不能当作赛前证据。
 
 让球盘当前生产策略是透明市场逐场规则，策略键为 `transparent_market_v1|bid2_lower_water|agreement0.60|quotes6`。`apply_handicap_transparent_market_rule_to_issue()` 在单场保存和整期预测后，对同期期数未结算 latest runs 批量写回让球推荐、方向、策略版本和仓位；出手时还写回所选立博盘口线、双侧水位及该批报价一致度，页面展示和赛后结算不得继续沿用基础模型盘口。已结算 run 跳过，`selected_match_ids` 存在时只处理勾选比赛。每场读取该 run 预测时间之前最新一批 `market_type='handicap'`、`is_executable=1` 且早于开赛的 `odds_snapshots`，至少 6 家唯一公司、必须包含立博，低水方向多数度不低于 60% 时按立博低水侧主推，否则观望。它不读取历史预热/冻结状态、期内配额、胜平负推荐、比分结果、其它最终策略字段或当前期结算标签。`apply_handicap_exact_block_walk_to_issue()` 仅保留兼容和研究用途，生产调用链不再调用它。
 
@@ -173,7 +184,7 @@ Web 批量采集、预测、赛果结算和删除表单支持 `selected_match_id
 
 `suggested_stake_pct` 是胜平负主推荐链路的最终仓位字段，会被 `wdl_strict_source_selector` 写回。让球盘使用独立持久化列 `handicap_suggested_stake_pct`；透明市场规则对主推动作写 `0.5`、观望写 `0.0`，Flask 页面直接显示该值。旧策略行仍可在 `_handicap_suggested_stake_pct()` 中使用基于方向、赔率、覆盖概率、EV 和信心的兼容派生逻辑。
 
-当前期赛果同步结算完成后，`settle_issue_results()` 会重算当期 TOP3。首页 TOP3 卡片会对已结算场次显示命中/错误、实际赛果和比分；顶部命中率只使用已结算 TOP3 作为分母，待结算场次不参与统计。
+当前期按已保存的预测结算；“结算历史”调用 `settle_issue_results(refresh_prediction=True)`，会先刷新历史预测。
 
 ## 学习闭环现状
 

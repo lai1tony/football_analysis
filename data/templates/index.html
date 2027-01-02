@@ -477,7 +477,7 @@
       </section>
 
       {% if current %}
-      {% if prediction_result_summary.get('historical_review_matches', 0) %}
+      {% if prediction_result_summary.get('historical_review_matches') or prediction_result_summary.get('historical_review_handicap_samples') or prediction_result_summary.get('historical_review_handicap_pushes') or prediction_result_summary.get('historical_review_over_under_samples') or prediction_result_summary.get('historical_review_over_under_pushes') %}
       <section class="section-card">
         <div class="section-title">历史复盘结算统计</div>
         <div class="prediction-shell-title-note">使用赛后采集资料生成的分析结果，单独对照实际赛果，不计入赛前预测统计或学习样本。</div>
@@ -572,6 +572,18 @@
             {% if db_status['read_only'] %}disabled title="数据库当前只读，无法结算"{% endif %}
           >同步赛果并结算当前场次</button>
         </form>
+        {% for market, label in [('handicap', '让球'), ('over_under', '大小球')] %}
+        <form method="post" action="{{ url_for('predict_single', match_id=current['match_id'], market=market) }}" class="market-prediction-form" data-busy-form data-progress-form="predict">
+          <input type="hidden" name="issue" value="{{ selected_issue }}">
+          <button
+            type="submit"
+            class="btn btn-accent"
+            data-idle-text="当前对赛{{ label }}预测"
+            data-busy-text="{{ label }}预测中..."
+            {% if db_status['read_only'] %}disabled title="数据库当前只读，无法预测"{% endif %}
+          >当前对赛{{ label }}预测</button>
+        </form>
+        {% endfor %}
       </div>
 
       <div class="summary-grid">
@@ -599,9 +611,22 @@
           <div class="summary-label">数据来源</div>
           <div class="summary-value">500 胜负彩 / 数据分析 / 欧指 / 投注</div>
         </div>
-        <div class="summary-card summary-card-accent">
+        <div id="recent-prediction" class="summary-card summary-card-accent">
+          {% if failed_predictions %}
+          <div class="summary-label">最近预测 · 本期 {{ failed_predictions|length }} 场失败{% if latest_prediction %} · {{ latest_prediction['created_at'] }}{% endif %}</div>
+          <ul class="unsettled-match-list">
+            {% for failure in failed_predictions %}
+            {% set match = failure.match %}
+            <li>
+              <a href="{{ url_for('index', issue=selected_issue, match_id=match.match_id) }}">{{ match.match_no }}. {{ match.home_team }} vs {{ match.away_team }}</a>
+              <span>{{ failure.markets }}预测失败</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}
           <div class="summary-label">最近预测</div>
           <div class="summary-value">{{ latest_prediction['created_at'] if latest_prediction else '-' }}</div>
+          {% endif %}
         </div>
         <div id="unsettled-matches" class="summary-card summary-card-settlement{% if unsettled_matches %} has-unsettled{% endif %}">
           <div class="summary-label">本期未结算赛事 · {{ unsettled_matches|length }} 场</div>
@@ -627,6 +652,7 @@
       {% set settlement_status_labels = {'': '未结算', 'settled': '自动结算', 'manual_override': '手工修正'} %}
       {% set handicap_settlement_labels = {'full_win': '全赢', 'half_win': '半赢', 'push': '走盘', 'half_loss': '半输', 'full_loss': '全输'} %}
       {% set canonical_review_model = canonical_prediction and (canonical_prediction.get('effective_action_source') == 'review_model' or canonical_prediction.get('strategy_version') == 'review_model_v1') %}
+      {% set has_wdl = canonical_review_model and canonical_prediction.get('recommended_outcome') in settlement_outcome_codes %}
       <section class="section-card settlement-shell">
         <div class="section-title prediction-shell-title">
           <div>赛后结算</div>
@@ -658,7 +684,7 @@
             </div>
           </div>
 
-          {% if canonical_review_model and not canonical_prediction.get('historical_analysis') and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
+          {% if has_wdl and not canonical_prediction.get('historical_analysis') and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
           <div class="wdl-miss-banner">
             <strong>胜平负未命中</strong>
             <span>预测 {{ settlement_outcome_labels.get(canonical_prediction.get('recommended_outcome'), '暂无预测') }}，实际 {{ settlement_outcome_labels.get(canonical_feedback['actual_result'], canonical_feedback['actual_result']) }}{% if canonical_feedback['actual_score'] %}（{{ canonical_feedback['actual_score'] }}）{% endif %}</span>
@@ -720,7 +746,9 @@
                 <div class="settlement-meta-item">
                   <span>胜平负命中</span>
                   <strong>
-                    {% if canonical_review_model and canonical_feedback %}
+                    {% if canonical_review_model and not has_wdl %}
+                    未预测
+                    {% elif has_wdl and canonical_feedback %}
                     <span class="{% if not canonical_feedback['hit_recommendation'] %}wdl-missed-text{% endif %}">{{ '命中' if canonical_feedback['hit_recommendation'] else '未命中' }}</span>
                     {% elif canonical_review_model %}
                     未结算
@@ -732,7 +760,9 @@
                 <div class="settlement-meta-item">
                   <span>让球结算</span>
                   <strong>
-                    {% if canonical_review_model and canonical_feedback %}
+                    {% if canonical_review_model and not canonical_prediction.get('handicap_recommended_side') %}
+                    未预测
+                    {% elif canonical_review_model and canonical_feedback %}
                     {{ handicap_settlement_labels.get(canonical_feedback['handicap_settlement_state'], '待结算') }}
                     {% elif canonical_review_model %}
                     未结算
@@ -807,7 +837,7 @@
         {% set review_model_run = latest_prediction.get('effective_action_source') == 'review_model' or latest_prediction.get('strategy_version') == 'review_model_v1' %}
         {% if review_model_run %}
         {% set latest_outcome = latest_prediction.get('recommended_outcome', '') %}
-        {% set latest_wdl_missed = not latest_prediction.get('historical_analysis') and canonical_review_model and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
+        {% set latest_wdl_missed = has_wdl and not latest_prediction.get('historical_analysis') and canonical_feedback and not canonical_feedback['hit_recommendation'] %}
         {% set handicap_side_labels = {'home': '主队', 'away': '客队'} %}
         <div class="prediction-shell-body">
           {% if latest_wdl_missed %}
@@ -825,6 +855,11 @@
             <div class="prediction-metric-card prediction-metric-card-highlight">
               <div class="prediction-label">{{ '让球盘待重新预测' if latest_prediction.get('handicap_prediction_stale') else '让球盘预测' }}</div>
               <div class="prediction-outcome">{{ latest_prediction.get('handicap_display_side_label') or handicap_side_labels.get(latest_prediction.get('handicap_recommended_side'), '暂无方向') }}</div>
+              {% if latest_prediction.get('handicap_predicted_at') %}
+              <div class="prediction-sub">{{ '赛后复盘' if latest_prediction.get('handicap_post_match') else '赛前预测' }} · {{ latest_prediction.get('handicap_predicted_at') }}</div>
+              {% if latest_prediction.get('handicap_prediction_model_name') %}<div class="prediction-sub">模型：{{ latest_prediction.get('handicap_prediction_model_name') }}</div>{% endif %}
+              {% endif %}
+              {% if latest_prediction.get('handicap_recommended_side') %}
               <div class="prediction-result-label">{{ latest_prediction.get('handicap_display_line_title') or '预测使用盘口' }}</div>
               <div class="prediction-outcome">{{ latest_prediction.get('handicap_display_line_label') or latest_prediction.get('handicap_line_label') or '盘口待补充' }}</div>
               {% set display_home_odds = latest_prediction.get('handicap_display_home_odds', latest_prediction.get('handicap_home_odds')) %}
@@ -834,6 +869,7 @@
               {% endif %}
               {% if latest_prediction.get('handicap_display_bookmaker') %}<div class="prediction-sub">盘口公司：{{ latest_prediction.get('handicap_display_bookmaker') }}</div>{% endif %}
               {% if latest_prediction.get('handicap_prediction_notice') %}<div class="prediction-sub">{{ latest_prediction.get('handicap_prediction_notice') }}</div>{% endif %}
+              {% endif %}
             </div>
             <div class="prediction-metric-card prediction-metric-card-highlight">
               <div class="prediction-label">大小球预测</div>
@@ -850,7 +886,10 @@
               <div class="prediction-sub">大小球盘口待补充</div>
               {% endif %}
               <div class="prediction-sub">模型：{{ latest_prediction.get('over_under_prediction_model_name') or '-' }}</div>
-              {% if latest_prediction.get('historical_analysis') %}<div class="prediction-sub">大小球结算：{{ latest_prediction.get('over_under_settlement_label') }}</div>{% endif %}
+              {% if latest_prediction.get('over_under_predicted_at') %}
+              <div class="prediction-sub">{{ '赛后复盘' if latest_prediction.get('over_under_post_match') else '赛前预测' }} · {{ latest_prediction.get('over_under_predicted_at') }}</div>
+              {% endif %}
+              {% if latest_prediction.get('historical_analysis') or latest_prediction.get('over_under_post_match') %}<div class="prediction-sub">大小球结算：{{ latest_prediction.get('over_under_settlement_label') }}</div>{% endif %}
             </div>
           </div>
           <div class="prediction-review-note prediction-review-pill-completed">
@@ -858,10 +897,10 @@
             {% if latest_prediction.get('handicap_prediction_stale') %}
             <div>{{ latest_prediction.get('handicap_prediction_notice') }}</div>
             {% else %}
-            <div><strong>胜平负依据：</strong>{{ latest_prediction.get('llm_review_reason') or '模型未提供文字理由。' }}</div>
-            <div><strong>让球依据：</strong>{{ latest_prediction.get('handicap_reason') or '模型未提供文字理由。' }}</div>
+            {% if latest_outcome %}<div><strong>胜平负依据：</strong>{{ latest_prediction.get('llm_review_reason') or '模型未提供文字理由。' }}</div>{% endif %}
+            <div><strong>让球依据：</strong>{{ latest_prediction.get('handicap_reason') or ('模型未提供文字理由。' if latest_prediction.get('handicap_recommended_side') else '尚未生成让球预测。') }}</div>
             {% endif %}
-            <div class="prediction-sub">模型：{{ latest_prediction.get('review_model_name') or latest_prediction.get('llm_model') or '-' }} · {{ latest_prediction.get('created_at') }}</div>
+            {% if latest_outcome %}<div class="prediction-sub">模型：{{ latest_prediction.get('review_model_name') or latest_prediction.get('llm_model') or '-' }} · {{ latest_prediction.get('created_at') }}</div>{% endif %}
             <div><strong>大小球依据：</strong>{{ latest_prediction.get('over_under_prediction_reason') or '尚未生成大小球预测。' }}</div>
           </div>
           <div class="run-history-card prediction-detail-block">
@@ -877,7 +916,7 @@
                   <div class="run-review-reason"><strong>大小球依据：</strong>{{ latest_prediction.get('over_under_prediction_reason') }}</div>
                   {% endif %}
                   {% if not latest_prediction.get('handicap_prediction_stale') and (latest_prediction.get('llm_review_reason') or latest_prediction.get('handicap_reason')) %}
-                  <div class="run-review-reason"><strong>胜平负依据：</strong>{{ latest_prediction.get('llm_review_reason') or '模型未提供文字理由。' }}</div>
+                  {% if latest_outcome %}<div class="run-review-reason"><strong>胜平负依据：</strong>{{ latest_prediction.get('llm_review_reason') or '模型未提供文字理由。' }}</div>{% endif %}
                   <div class="run-review-reason"><strong>让球依据：</strong>{{ latest_prediction.get('handicap_reason') or '模型未提供文字理由。' }}</div>
                   {% endif %}
                 </div>
